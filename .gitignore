@@ -31,8 +31,10 @@ wheels/
 # Data & Runtime Files
 data/*.xlsx
 data/*.csv
+data/qdrant_storage/
 data/cache/
 *.log
+
 
 # IDE & Editor
 .vscode/

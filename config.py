@@ -40,6 +40,12 @@ class Config:
     GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL: str = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
+    # Vector DB (Qdrant)
+    QDRANT_HOST: str = os.getenv("QDRANT_HOST", "localhost")
+    QDRANT_PORT: int = int(os.getenv("QDRANT_PORT", "6333"))
+    QDRANT_COLLECTION: str = os.getenv("QDRANT_COLLECTION", "argus_corpus")
+    QDRANT_STORAGE_DIR: Path = BASE_DIR / "data" / "qdrant_storage"
+
     # Integrations
     APOLLO_API_KEY: str = os.getenv("APOLLO_API_KEY", "")
     CAREER_TRACKER_PATH: Path = BASE_DIR / os.getenv("CAREER_TRACKER_PATH", "data/career_outreach_tracker.xlsx")
@@ -49,6 +55,8 @@ class Config:
     def ensure_directories(cls):
         cls.DATA_DIR.mkdir(parents=True, exist_ok=True)
         cls.ACADEMIC_DOCS_DIR.mkdir(parents=True, exist_ok=True)
+        cls.QDRANT_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+
 
 
 config = Config()

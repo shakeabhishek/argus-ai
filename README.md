@@ -1,14 +1,13 @@
 # Argus 👁️⚡️
 ### The All-Seeing Multi-Agent Control Center
 
-**Argus** is a modular, production-ready multi-agent system designed to automate knowledge scouting, academic workflows, email/calendar triage, LinkedIn technical branding, and cold career outreach with an interactive Excel tracking pipeline.
+**Argus** is an autonomous multi-agent operating system designed to automate knowledge scouting, academic research, email/calendar triage, LinkedIn technical branding, and cold career outreach with an interactive Excel tracking pipeline.
 
-
-Operates over **Slack Socket Mode** (no public IP, ngrok, or port-forwarding required) with interactive **Block Kit cards** and automated **APScheduler** background cron triggers.
+Operates over **Slack Socket Mode** (zero-port forwarding / no ngrok) with interactive **Block Kit cards**, automated **APScheduler** background cron triggers, and a containerized **Qdrant Vector Database** for long-term semantic memory.
 
 ---
 
-## 🏗️ Architecture
+## 🏗️ System Architecture
 
 ```
                                   [ Slack / Mobile ]
@@ -27,76 +26,116 @@ Operates over **Slack Socket Mode** (no public IP, ngrok, or port-forwarding req
    │ AI Radar  │  │ Comms &   │     │  Academic │    │  Career & │  │ Systems & │
    │  Scout    │  │ Calendar  │     │ Grounding │    │ Outreach  │  │  Project  │
    │ (arXiv,   │  │ (Inbox,   │     │ (Notes,   │    │ (Apollo,  │  │  Mentor   │
-   │  GitHub,  │  │  Agenda)  │     │  Syllabi, │    │  LinkedIn,│  │ (AI Infra │
-   │  HuggingF)│  └───────────┘     │  Deadlines│    │  Excel)   │  │  Roadmap) │
-   └───────────┘                    └───────────┘    └───────────┘  └───────────┘
+   │  Journals,│  │  Agenda)  │     │  Syllabi, │    │  LinkedIn,│  │ (AI Infra │
+   │  GitHub)  │  └───────────┘     │  Deadlines│    │  Excel)   │  │  Roadmap) │
+   └─────┬─────┘                    └─────┬─────┘    └─────┬─────┘  └───────────┘
+         │                                │                │
+         └───────────────────┬────────────┴────────────────┘
+                             ▼
+                ┌──────────────────────────┐
+                │   QDRANT VECTOR STORE    │
+                │  (Docker: localhost:6333)│
+                │ - HNSW Vector Indexing   │
+                │ - Hybrid Search & Filters│
+                │ - Persistent Deduplication
+                └──────────────────────────┘
 ```
 
 ---
 
-## 🚀 Quickstart
+## 🐳 Infrastructure & Container Setup
 
-### 1. Installation
+Argus follows a **2-tier containerized architecture** using Docker Compose:
 
-```bash
-cd /Users/shakeitabhishek/.gemini/antigravity/scratch/agent-swarm
-
-# Create and activate virtual environment (optional but recommended)
-python3 -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
+```
+                         docker-compose.yml
+               ┌───────────────────────────────────┐
+               │                                   │
+               │   ┌───────────────────────────┐   │
+               │   │         qdrant            │   │
+               │   │  - Port 6333 (Dashboard)  │   │
+               │   │  - Persistent Volume      │   │
+               │   └─────────────▲─────────────┘   │
+               │                 │ (Network)       │
+               │   ┌─────────────┴─────────────┐   │
+               │   │        argus-core         │   │
+               │   │  - Slack Socket Mode      │   │
+               │   │  - LangGraph Orchestrator │   │
+               │   │  - APScheduler Daemon     │   │
+               │   └───────────────────────────┘   │
+               └───────────────────────────────────┘
 ```
 
-### 2. Configuration (`.env`)
+### 1. Vector Database: Qdrant
+* **Engine:** Written in Rust, optimized for high-throughput cosine/dot-product similarity search and payload filtering.
+* **Web UI / Dashboard:** Accessible at **`http://localhost:6333/dashboard`**
+  * Visually inspect collections, payload metadata, and live vector queries in your browser.
+* **Storage:** Data is mounted to `./data/qdrant_storage` on your host.
 
-Copy the example configuration:
+### 2. Launching Services
 ```bash
-cp .env.example .env
+# Start Qdrant in the background
+docker compose up -d qdrant
+
+# Verify Qdrant is healthy
+curl http://localhost:6333
+# Expected output: {"title":"qdrant - vector search engine","version":"..."}
+
+# Launch entire Argus stack (Qdrant + Argus Core Daemon) in containers
+docker compose up -d
 ```
-
-Open `.env` and fill in:
-1. `SLACK_BOT_TOKEN` (`xoxb-...`): Created under **OAuth & Permissions** on Slack API.
-2. `SLACK_APP_TOKEN` (`xapp-...`): Created under **Socket Mode** on Slack API.
-3. `GEMINI_API_KEY`: Get from [Google AI Studio](https://aistudio.google.com/app/api-keys).
-
-### 3. Slack Workspace Setup (5 Minutes)
-
-1. Go to [api.slack.com/apps](https://api.slack.com/apps) -> **Create New App** -> **From scratch**.
-2. **Enable Socket Mode**:
-   * Navigate to **Settings** -> **Socket Mode** -> Toggle **Enable Socket Mode** to ON.
-   * Generate an **App-Level Token** named `socket-token` with the `connections:write` scope. Paste this as `SLACK_APP_TOKEN` in `.env`.
-3. **Configure Bot Permissions**:
-   * Navigate to **Features** -> **OAuth & Permissions** -> **Bot Token Scopes** and add:
-     - `chat:write`
-     - `channels:history`
-     - `groups:history`
-     - `im:history`
-     - `im:write`
-     - `app_mentions:read`
-4. **Install App to Workspace**:
-   * Click **Install to Workspace** and authorize.
-   * Copy the **Bot User OAuth Token** (`xoxb-...`) into `.env` as `SLACK_BOT_TOKEN`.
-5. **Create Channels**:
-   * Create channels in your workspace: `#ai-radar`, `#career-outreach`, `#academic-copilot`, `#calendar-inbox`, `#linkedin-content`.
-   * Invite your bot to these channels by typing `/invite @YourBotName`.
 
 ---
 
-## 🏃 Running the Swarm
+## 📄 Live Research Paper & Journal Ingestion Pipeline
 
-### Option A: Slack Daemon Mode (Primary)
-```bash
-python main.py
-```
-Your bot will connect via secure WebSockets and start listening for mentions, direct messages, and interactive button clicks.
+Argus features an automated research pipeline (`src/services/paper_scanner.py`) tailored for an **AI Systems & Infrastructure Engineer**:
 
-### Option B: Interactive Terminal / CLI Mode (No Slack Needed)
+### 1. Targeted Categories
+Argus queries the arXiv API and academic feeds across 4 core systems and ML categories:
+* **`cs.DC`**: Distributed, Parallel, and Cluster Computing (distributed training, vLLM/SGLang runtime clusters, KV cache offloading)
+* **`cs.AR`**: Hardware Architecture (GPU architecture, memory bandwidth, accelerator designs)
+* **`cs.LG`**: Machine Learning (model architectures, optimization algorithms)
+* **`cs.AI`**: Artificial Intelligence (reasoning, speculative decoding, agentic paradigms)
+
+### 2. Ingestion & Deduplication Flow
+1. **Automated Fetch:** Scans arXiv Atom feeds for recent submissions matching categories and high-signal keywords (e.g. `KV cache`, `PagedAttention`, `Triton`, `speculative decoding`).
+2. **Deterministic Deduplication:** Checks Qdrant if `arxiv_id` already exists before processing.
+3. **Vector Embedding:** Embeds title + abstract into a 384-dimensional dense vector.
+4. **Payload Storage:** Stores structured metadata (`authors`, `published_date`, `categories`, `url`, `pdf_url`) into the Qdrant `argus_corpus` collection.
+
+---
+
+## 🚀 Quickstart & Running Modes
+
+### Option A: Local Development Mode (Recommended during feature building)
+Run Qdrant in Docker, but run Python directly on your Mac for instant code reload:
 ```bash
-python main.py --cli
+# 1. Start Qdrant
+docker compose up -d qdrant
+
+# 2. Interactive CLI Mode
+python3 main.py --cli
+
+# 3. Slack Gateway Daemon Mode
+python3 main.py
 ```
-Allows immediate local testing and pair programming with your Chief of Staff and specialists directly in your terminal or inside `agy` CLI!
+
+### Option B: Full Containerized Daemon (Production)
+```bash
+docker compose up -d
+docker compose logs -f argus-core
+```
+
+---
+
+## 🧪 Verification & Testing
+
+Run the automated test suite covering the Excel Tracker, Chief of Staff routing, Card Builder, and live Qdrant indexing:
+
+```bash
+python3 -m unittest tests/test_swarm.py
+```
 
 ---
 

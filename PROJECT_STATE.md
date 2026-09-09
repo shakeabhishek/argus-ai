@@ -29,7 +29,13 @@ Named after the mythical all-seeing sentinel, Argus monitors knowledge feeds, sc
 - [x] Slack Bolt Socket Mode gateway & Block Kit UI cards created
 - [x] Background cron runner configured
 - [x] Connected to GitHub repo: `https://github.com/shakeabhishek/argus-ai`
+- [x] Containerized Infrastructure with Docker Compose (`qdrant` + `argus-core`)
+- [x] Live Qdrant Vector Store with Web UI (`http://localhost:6333/dashboard`)
+- [x] Live Research Paper & Journal Ingestion Pipeline (`src/services/paper_scanner.py`)
+- [x] Automated Unit Test suite (5/5 passing)
+- [ ] LangGraph StateGraph refactor with SQLite checkpointer
 - [ ] User provides `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, and `GEMINI_API_KEY` in `.env`
+
 
 
 ## Running the System

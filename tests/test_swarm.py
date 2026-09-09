@@ -94,6 +94,24 @@ class TestSwarmSystem(unittest.TestCase):
         self.assertTrue(any(b.get("type") == "actions" for b in blocks))
         self.assertTrue(any("Approve & Send" in str(b) for b in blocks))
 
+    def test_vector_store_indexing_and_search(self):
+        from src.memory.vector_store import ArgusVectorStore
+        vs = ArgusVectorStore()
+        # Test document indexing
+        success = vs.index_document(
+            doc_id="test-doc-123",
+            title="FlashAttention-3 Implementation Notes",
+            text="FlashAttention-3 leverages asynchronous WGMMA instructions on Hopper H100 GPUs.",
+            domain="research_paper",
+        )
+        self.assertTrue(success)
+        self.assertTrue(vs.document_exists("test-doc-123"))
+
+        # Test semantic search
+        results = vs.search("Hopper GPU attention", domain="research_paper", limit=3)
+        self.assertGreater(len(results), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
+
