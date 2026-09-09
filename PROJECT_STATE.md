@@ -28,8 +28,9 @@ Named after the mythical all-seeing sentinel, Argus monitors knowledge feeds, sc
 - [x] Chief of Staff Orchestrator implemented
 - [x] Slack Bolt Socket Mode gateway & Block Kit UI cards created
 - [x] Background cron runner configured
+- [x] Connected to GitHub repo: `https://github.com/shakeabhishek/argus-ai`
 - [ ] User provides `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`, and `GEMINI_API_KEY` in `.env`
-- [ ] Connect remote GitHub repository
+
 
 ## Running the System
 ```bash
