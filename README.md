@@ -106,7 +106,37 @@ Argus queries the arXiv API and academic feeds across 4 core systems and ML cate
 
 ---
 
+## 🔄 Cyclical StateGraph & Human-in-the-Loop Architecture
+
+Argus implements a deterministic **LangGraph-style State Machine** (`src/orchestrator/state_graph.py`) with persistent ACID checkpointing in SQLite:
+
+```
+[User Request] ──> [ 1. Triage Node ] 
+                          │
+                          ▼
+                  [ 2. Specialist Node ]
+                          │
+            ┌─────────────┴─────────────┐
+            ▼                           ▼
+  {High-Stakes Action?}         {Normal Query}
+            │                           │
+            ▼                           ▼
+[ 3. Human Approval Node ]    [ 4. Qdrant Memory Node ]
+  • Pauses graph execution      • Auto-embeds turn into Qdrant
+  • Saves state to SQLite DB    • Domain: "chat_interaction"
+  • Waits for Slack button      • Status: "completed"
+```
+
+### Key Engineering Features:
+1. **Typed State (`ArgusState`)**: Tracks `session_id`, `active_domain`, `messages`, `pending_action`, and `approval_status`.
+2. **ACID Checkpointer (`SqliteCheckpointer`)**: Serializes graph checkpoints to `data/argus_state_graph.db`. If you close your terminal or Slack, the pending state persists indefinitely.
+3. **Interruptible Execution**: High-stakes operations (sending cold emails or LinkedIn outreach) pause at `human_approval_node`. When you click `[Approve]` in Slack, `resume_after_approval()` seamlessly reloads the checkpoint and finishes the job.
+4. **Autonomous Memory Ingestion**: Every interaction (both your prompt and Argus's response) is automatically vectorized and saved into Qdrant under `domain="chat_interaction"` for future semantic recall.
+
+---
+
 ## 🚀 Quickstart & Running Modes
+
 
 ### Option A: Local Development Mode (Recommended during feature building)
 Run Qdrant in Docker, but run Python directly on your Mac for instant code reload:
