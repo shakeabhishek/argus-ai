@@ -75,18 +75,20 @@ class ChiefOfStaff:
 
         # If general inquiry, generate high-level orchestration greeting
         return {
-            "agent": "ChiefOfStaff",
+            "agent": "Argus",
             "text": (
-                "👋 *Chief of Staff at your service.*\n\n"
-                "I manage your personal agent swarm. You can talk to me directly here, or use our dedicated channels:\n"
+                "👁️ *Argus Control Center at your service.*\n\n"
+                "I am your all-seeing Chief of Staff, orchestrating your specialist swarm 24/7. "
+                "You can talk to me directly here, or visit our dedicated channels:\n"
                 f"• `#{config.SLACK_CHANNEL_AI_RADAR}` – AI Knowledge Radar & arXiv digests\n"
                 f"• `#{config.SLACK_CHANNEL_CAREER}` – Job applications, Apollo leads, & Excel outreach tracker\n"
                 f"• `#{config.SLACK_CHANNEL_ACADEMIC}` – Schoolwork grounding, homework tutor, & deadline alerts\n"
                 f"• `#{config.SLACK_CHANNEL_CALENDAR}` – Daily agenda & priority inbox triage\n"
                 f"• `#{config.SLACK_CHANNEL_LINKEDIN}` – High-signal technical LinkedIn post ideas\n\n"
-                "How can the swarm assist you right now?"
+                "How can Argus assist you right now?"
             ),
         }
+
 
     def generate_full_morning_briefing(self) -> Dict[str, Any]:
         """Synthesizes a combined morning briefing from all relevant agents."""

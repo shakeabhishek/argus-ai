@@ -1,9 +1,11 @@
-# Agent Swarm Project State
+# Argus: Personal AI Swarm & Control Center 👁️⚡️
 
 > **Ground Truth File**: Read by both the Antigravity Desktop App and the `agy` CLI to synchronize context across sessions.
 
 ## Overview
-A personal AI operations center running a hierarchical multi-agent swarm over Slack Socket Mode.
+**Argus** is an autonomous multi-agent operations center running a hierarchical swarm over Slack Socket Mode.
+Named after the mythical all-seeing sentinel, Argus monitors knowledge feeds, school deadlines, emails, and job outreaches 24/7.
+
 
 ## Architecture
 - **Gateway**: Slack Bolt with Socket Mode (`src/gateway/slack_app.py`)

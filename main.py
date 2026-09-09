@@ -16,9 +16,10 @@ logger = logging.getLogger("SwarmMain")
 def run_interactive_cli(orchestrator: ChiefOfStaff):
     """Fallback interactive terminal loop to test the swarm directly without Slack."""
     print("\n" + "=" * 60)
-    print("🤖 AGENT SWARM - INTERACTIVE TERMINAL MODE")
+    print("👁️⚡️ ARGUS: THE ALL-SEEING AI CONTROL CENTER")
     print("=" * 60)
     print("Type your request or mention an agent domain.")
+
     print("Examples:")
     print("  - 'radar: what are the latest advances in speculative decoding?'")
     print("  - 'career: draft outreach to John Doe, VP Infra at Scale AI'")

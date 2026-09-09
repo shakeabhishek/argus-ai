@@ -1,6 +1,8 @@
-# Personal Agent Swarm 🤖⚡️
+# Argus 👁️⚡️
+### The All-Seeing Multi-Agent Control Center
 
-A modular, production-ready multi-agent system designed to automate knowledge scouting, academic workflows, email/calendar triage, LinkedIn technical branding, and cold career outreach with an interactive Excel tracking pipeline.
+**Argus** is a modular, production-ready multi-agent system designed to automate knowledge scouting, academic workflows, email/calendar triage, LinkedIn technical branding, and cold career outreach with an interactive Excel tracking pipeline.
+
 
 Operates over **Slack Socket Mode** (no public IP, ngrok, or port-forwarding required) with interactive **Block Kit cards** and automated **APScheduler** background cron triggers.
 
