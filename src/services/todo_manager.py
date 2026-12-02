@@ -991,17 +991,19 @@ class UnifiedTodoManager:
         p1 = [t for t in active if t.get("priority") == self.PRIORITY_P1]
         p2 = [t for t in active if t.get("priority") in [self.PRIORITY_P2, self.PRIORITY_P3]]
 
+        from src.gateway.ui_cards import SlackCardBuilder
+
         blocks: List[Dict[str, Any]] = [
             {
                 "type": "header",
-                "text": {"type": "plain_text", "text": f"Argus Action Items · {len(active)} Pending", "emoji": False},
+                "text": {"type": "plain_text", "text": f"Action Items  ·  {len(active)} Open", "emoji": False},
             },
             {
                 "type": "context",
                 "elements": [
                     {
                         "type": "mrkdwn",
-                        "text": f"🔴 *{len(p0)} Critical* (< 24h)   |   🟡 *{len(p1)} High* (24–72h)   |   ⚪ *{len(p2)} Upcoming*",
+                        "text": f"`P0` {len(p0)} critical   ·   `P1` {len(p1)} high   ·   `P2` {len(p2)} upcoming",
                     }
                 ],
             },
@@ -1011,32 +1013,36 @@ class UnifiedTodoManager:
         display_tasks = active[:limit]
         for idx, t in enumerate(display_tasks, 1):
             title = self.clean_task_title(t.get("title", "Untitled"))
-            context = self.clean_context(t.get("context", ""))
+            raw_ctx = self.clean_context(t.get("context", ""))
+            short_ctx = SlackCardBuilder.shorten_course_name(raw_ctx) if raw_ctx else ""
             due_str = self._format_relative_date(t.get("due_at")) or t.get("due_human") or "No deadline"
             hours = t.get("hours_remaining")
 
-            badge = f"`[{hours:.0f}h left]` " if hours is not None and hours < 72 else ""
-            ctx_badge = f"*{context}* · " if context else ""
+            badge = f" · `{hours:.0f}h`" if hours is not None and hours < 72 else ""
+            ctx_badge = f"  ·  {short_ctx}" if short_ctx and short_ctx != "General" else ""
             disp_id = self.get_display_id(t["id"])
             url = t.get("url", "")
-            link = f" <{url}|↗>" if url else ""
+            link = f"  <{url}|↗>" if url else ""
 
             is_p0 = t.get("priority") == self.PRIORITY_P0
-            priority_dot = "🔴" if is_p0 else "🟡" if t.get("priority") == self.PRIORITY_P1 else "⚪"
+            p_tag = "P0" if is_p0 else ("P1" if t.get("priority") == self.PRIORITY_P1 else "P2")
+
+            done_btn: Dict[str, Any] = {
+                "type": "button",
+                "text": {"type": "plain_text", "text": "Done", "emoji": False},
+                "value": t["id"],
+                "action_id": "todo_complete_action",
+            }
+            if is_p0:
+                done_btn["style"] = "primary"
 
             blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"{priority_dot} *{idx}.* *{title}*{link}\n      {badge}{ctx_badge}Due: {due_str} · `#{disp_id}`",
+                    "text": f"*{title}*{ctx_badge}{link}\n`{p_tag}`  {due_str}{badge}  ·  `#{disp_id}`",
                 },
-                "accessory": {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "Done", "emoji": False},
-                    "style": "primary" if is_p0 else "default",
-                    "value": t["id"],
-                    "action_id": "todo_complete_action",
-                },
+                "accessory": done_btn,
             })
 
         if len(active) > len(display_tasks):
@@ -1046,7 +1052,7 @@ class UnifiedTodoManager:
                 "elements": [
                     {
                         "type": "mrkdwn",
-                        "text": f"_...and {remaining_cnt} more upcoming tasks. Reply `@Argus todo all` or open the <http://localhost:8000|Mission Control Dashboard> to view all._",
+                        "text": f"+{remaining_cnt} more open  ·  Reply `@Argus todo all` or open <http://localhost:8000|Mission Control>.",
                     }
                 ],
             })
@@ -1063,23 +1069,14 @@ class UnifiedTodoManager:
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "Add Personal Task", "emoji": False},
+                        "text": {"type": "plain_text", "text": "New Task", "emoji": False},
                         "action_id": "open_add_task_modal",
                     },
                     {
                         "type": "button",
-                        "text": {"type": "plain_text", "text": "Open Web Dashboard ↗", "emoji": False},
+                        "text": {"type": "plain_text", "text": "Mission Control ↗", "emoji": False},
                         "url": "http://localhost:8000",
                     },
-                ],
-            },
-            {
-                "type": "context",
-                "elements": [
-                    {
-                        "type": "mrkdwn",
-                        "text": "💡 *Quick Actions:* Click *Done* button or reply `@Argus done <#>` (e.g. `@Argus done 1`). Undo via `@Argus undo <#>`.",
-                    }
                 ],
             },
         ])

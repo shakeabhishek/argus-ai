@@ -218,9 +218,9 @@ Operational Rules & Learnings:
                 final_blocks.extend(blocks)
                 res["blocks"] = final_blocks
 
-            # Attach compact 👍 / 👎 Langfuse telemetry buttons if a trace_id was captured and no custom interactive actions exist
+            # Attach minimalist Langfuse feedback buttons if a trace_id was captured and no custom attachments exist
             trace_id = res.get("trace_id")
-            if trace_id:
+            if trace_id and not res.get("attachments"):
                 from src.gateway.ui_cards import SlackCardBuilder
                 fb_block = SlackCardBuilder.build_feedback_actions_block(trace_id)
                 existing_blocks = res.get("blocks")
@@ -410,7 +410,13 @@ Operational Rules & Learnings:
             self.report_status(ctx, "Running unified health watchdog...")
             wd = HealthWatchdog(orchestrator=self)
             rep = wd.check_all()
-            res = {"agent": "ArgusWatchdog", "text": wd.format_slack_report(rep), "health": rep}
+            payload = wd.build_slack_payload(rep)
+            res = {
+                "agent": "ArgusWatchdog",
+                "text": payload["text"],
+                "attachments": payload.get("attachments"),
+                "health": rep,
+            }
             return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
 
         # Global Intent Check: Cross-Agent Collaboration Chains (Paper->Project->LinkedIn, Prep for Tomorrow)

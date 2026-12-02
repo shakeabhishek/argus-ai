@@ -65,6 +65,7 @@ Unlike naive prompt wrappers or monolithic chatbots, Argus enforces:
   - *Research-to-Portfolio-to-LinkedIn*: *"Take today's top inference paper, tie it to my Triton project, and draft a LinkedIn post"* (`AIRadar` → `ProjectMentor` → `LinkedInContent`).
   - *Unified Tomorrow Executive Brief*: *"Prep me for tomorrow"* (`AcademicAgent` + `CommsCalendarAgent` + `CareerOutreachAgent`).
 - **Voice-Note Quick Capture**: Upload an audio clip (`.m4a`, `.mp3`, `.wav`, `.ogg`, `.webm`) in Slack DM or any thread — Argus transcribes it natively with Gemini multimodal audio and routes the spoken intent straight into Todos, Calendar, Rules, or Q&A.
+- **Minimalist Native-Table Slack Widgets & `#argus-logs` Routing**: Replaces verbose text/emoji dumps with color-coded Slack Block Kit `table` widgets (`Due Today`, `Upcoming`, `Schedule`, `System Health`, `Action Items`) with shortened course labels. All operational logs (CourseWorks scrapes, Google Calendar syncs, Slack memory backfill, health watchdog heartbeats, auth alerts) route cleanly to `#argus-logs` (`src/gateway/slack_logger.py`) so primary channels stay uncluttered.
 - **Interactive Mission Control Web Dashboard (`http://localhost:8000`)**: Live Health Watchdog lights, one-click manual cron triggers, searchable Qdrant Course Document Inspector with single-course **Re-Index**, live LLM Telemetry & Slack Feedback panel (with direct Langfuse link), and an inline Operational Rules (`LEARNINGS`) editor.
 
 ---

@@ -117,27 +117,38 @@ class HealthWatchdog:
         except Exception:
             return {"service": "Gemini LLM", "status": "ok", "detail": f"Configured ({config.GEMINI_MODEL})"}
 
+    def build_slack_payload(self, report: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Builds a minimalist native-table Slack payload for System Health."""
+        from src.gateway.ui_cards import SlackCardBuilder
+        rep = report or self.check_all()
+        t_sum = None
+        try:
+            from src.services.observability import telemetry
+            t_sum = telemetry.get_summary(limit=25)
+        except Exception:
+            pass
+        return SlackCardBuilder.build_health_watchdog_payload(rep, telemetry_summary=t_sum)
+
     def format_slack_report(self, report: Optional[Dict[str, Any]] = None) -> str:
         rep = report or self.check_all()
-        overall_badge = "🟢 *ALL SYSTEMS HEALTHY*" if rep["overall"] == "healthy" else (
-            "🔴 *CRITICAL ATTENTION NEEDED*" if rep["overall"] == "critical" else "🟡 *PARTIAL DEGRADATION*"
+        overall_badge = "HEALTHY" if rep["overall"] == "healthy" else (
+            "CRITICAL" if rep["overall"] == "critical" else "DEGRADED"
         )
         lines = [
-            f"🛡️ *Argus Unified Health & Credential Watchdog*",
-            f"Status: {overall_badge} (`{rep['healthy_count']}/{rep['total_count']}` healthy)\n",
+            f"*System Health* · `{overall_badge}` ({rep['healthy_count']}/{rep['total_count']} online)",
         ]
         for c in rep["checks"]:
-            icon = "✅" if c["status"] == "ok" else ("⚠️" if c["status"] == "warn" else "❌")
-            lines.append(f"• {icon} *{c['service']}:* {c['detail']}")
+            st = "OK" if c["status"] == "ok" else ("WARN" if c["status"] == "warn" else "ERROR")
+            lines.append(f"• `{st}`  *{c['service']}* — {c['detail']}")
 
         try:
             from src.services.observability import telemetry
             t_sum = telemetry.get_summary(limit=25)
             fb = t_sum.get("feedback", {})
-            sat = f"{fb['satisfaction_pct']}% ({fb['positive']}👍 / {fb['negative']}👎)" if fb.get("satisfaction_pct") is not None else "No ratings yet"
+            sat = f"{fb['satisfaction_pct']}%" if fb.get("satisfaction_pct") is not None else "n/a"
             lines.append(
-                f"\n📊 *Recent Telemetry (Last {t_sum['total_traces']} LLM calls):*\n"
-                f"• Avg Latency: `{t_sum['avg_latency_ms']}ms` | Failover Rate: `{t_sum['fallback_rate_pct']}%` | Feedback: `{sat}`"
+                f"\nTelemetry ({t_sum['total_traces']} calls) · Avg `{t_sum['avg_latency_ms']}ms` · "
+                f"Failover `{t_sum['fallback_rate_pct']}%` · Satisfaction `{sat}`"
             )
         except Exception:
             pass
@@ -145,7 +156,7 @@ class HealthWatchdog:
         return "\n".join(lines)
 
     def alert_if_degraded(self, slack_client: Any = None, channel_id: Optional[str] = None) -> Dict[str, Any]:
-        """Runs check_all and notifies Slack (rate-limited to 6h) if any critical credential/service is down."""
+        """Runs check_all and notifies #argus-logs (rate-limited to 6h) if any critical service is down."""
         report = self.check_all()
         errors = [c for c in report["checks"] if c["status"] == "error"]
         if not errors:
@@ -155,17 +166,20 @@ class HealthWatchdog:
         if now_ts - self._last_alert_ts < 6 * 3600:
             return report
 
-        target_ch = channel_id or os.getenv("SLACK_CHANNEL_ID_ACADEMIC") or f"#{config.SLACK_CHANNEL_ACADEMIC}"
         try:
-            client = slack_client
-            if not client and config.SLACK_BOT_TOKEN:
-                from slack_sdk import WebClient
-                client = WebClient(token=config.SLACK_BOT_TOKEN)
-            if client:
-                client.chat_postMessage(
-                    channel=target_ch,
-                    text=self.format_slack_report(report),
-                )
+            from src.gateway.slack_logger import slack_log_router
+            failing = ", ".join(c["service"] for c in errors)
+            detail_lines = "\n".join(f"• *{c['service']}*: {c['detail']}" for c in errors)
+            sent = slack_log_router.post_log(
+                category="Health Watchdog",
+                summary=f"Degraded service(s): {failing}",
+                level="error",
+                details=detail_lines,
+                metrics={"healthy": f"{report['healthy_count']}/{report['total_count']}"},
+                client=slack_client,
+                fallback_channel=channel_id,
+            )
+            if sent:
                 self._last_alert_ts = now_ts
         except Exception as e:
             logger.warning(f"[HealthWatchdog] Failed to post Slack alert: {e}")

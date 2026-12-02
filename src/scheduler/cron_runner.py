@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from config import config
 from src.orchestrator.chief_of_staff import ChiefOfStaff
 from src.gateway.ui_cards import SlackCardBuilder
+from src.gateway.slack_logger import slack_log_router
 
 logger = logging.getLogger(__name__)
 
@@ -213,7 +214,7 @@ class SwarmScheduler:
             except Exception as e:
                 logger.warning(f"Could not fetch inbox triage or calendar conflict data: {e}")
 
-            calendar_blocks = SlackCardBuilder.build_calendar_morning_card(
+            cal_payload = SlackCardBuilder.build_calendar_morning_payload(
                 agenda,
                 inbox_triage=inbox_triage,
                 conflicts_data=conflicts_data,
@@ -222,11 +223,7 @@ class SwarmScheduler:
             cal_cid = self._resolve_channel("calendar-inbox")
             if self.slack_app:
                 try:
-                    self.slack_app.client.chat_postMessage(
-                        channel=cal_cid,
-                        blocks=calendar_blocks,
-                        text="📅 Executive Daily Agenda & Priority Inbox Sweep" if not is_catchup else "📅 Executive Daily Agenda & Priority Inbox Sweep (Catch-up after wake)",
-                    )
+                    SlackCardBuilder.post_payload(self.slack_app.client, cal_cid, cal_payload)
                     channels_contacted.append(f"#{self.orchestrator.channel_registry.resolve_channel_name(cal_cid, default='calendar-inbox')}")
                     logger.info(f"✅ Delivered daily agenda and inbox sweep to channel '{cal_cid}' (#calendar-inbox).")
                 except Exception as e:
@@ -234,19 +231,23 @@ class SwarmScheduler:
 
             # 2. Academic Deadlines & CourseWorks Readings -> #academic-copilot
             deadlines = self.orchestrator.academic_agent.get_upcoming_deadlines()
-            todos_snippet = ""
+            pending_todos = []
             if hasattr(self.orchestrator, "todo_manager") and self.orchestrator.todo_manager:
-                if hasattr(self.orchestrator.todo_manager, "format_briefing_snippet"):
-                    todos_snippet = self.orchestrator.todo_manager.format_briefing_snippet(max_items=4, source="COURSEWORKS")
-            acad_blocks = SlackCardBuilder.build_academic_morning_card(deadlines, todos_snippet, is_catchup=is_catchup)
+                todos = self.orchestrator.todo_manager.get_active_todos() if hasattr(self.orchestrator.todo_manager, "get_active_todos") else []
+                pending_todos = [
+                    t for t in todos
+                    if t.get("status") in ["pending", "PENDING", "IN_PROGRESS"]
+                    and (t.get("source") or "").upper() == "COURSEWORKS"
+                ]
+            acad_payload = SlackCardBuilder.build_academic_morning_payload(
+                deadlines=deadlines,
+                pending_todos=pending_todos,
+                is_catchup=is_catchup,
+            )
             acad_cid = self._resolve_channel("academic-copilot")
             if self.slack_app:
                 try:
-                    self.slack_app.client.chat_postMessage(
-                        channel=acad_cid,
-                        blocks=acad_blocks,
-                        text="📚 CourseWorks Daily Academic Digest" if not is_catchup else "📚 CourseWorks Daily Academic Digest (Catch-up after wake)",
-                    )
+                    SlackCardBuilder.post_payload(self.slack_app.client, acad_cid, acad_payload)
                     channels_contacted.append(f"#{self.orchestrator.channel_registry.resolve_channel_name(acad_cid, default='academic-copilot')}")
                     logger.info(f"✅ Delivered academic digest to channel '{acad_cid}' (#academic-copilot).")
                 except Exception as e:
@@ -255,12 +256,27 @@ class SwarmScheduler:
             details = f"Delivered morning briefings to {', '.join(channels_contacted)} (catchup={is_catchup})"
             self.orchestrator.daily_logger.log_cron("daily_morning_briefing", details=details)
             self.record_job_run("daily_morning_briefing", status="success", details=details)
+            slack_log_router.post_log(
+                category="Morning Briefing",
+                summary=f"Dispatched to {', '.join(channels_contacted) or 'none'}",
+                level="success",
+                metrics={"events": len(agenda), "deadlines": len(deadlines), "todos": len(pending_todos)},
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
         except Exception as e:
             logger.error(f"Morning briefings execution failed: {e}", exc_info=True)
             self.record_job_run("daily_morning_briefing", status="error", details=str(e))
+            slack_log_router.post_log(
+                category="Morning Briefing",
+                summary=f"Execution failed: {str(e)[:200]}",
+                level="error",
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
 
     def trigger_deadline_scan(self, is_catchup: bool = False):
-        """Scans academic deadlines, career follow-ups, and unified action items, posting updates to Slack."""
+        """Scans academic deadlines, career follow-ups, and unified action items, posting lean table widgets."""
         tag = "⚡️ [Catch-Up]" if is_catchup else "⏰ [Scheduled]"
         logger.info(f"{tag} Scanning academic deadlines & outreach follow-ups...")
         try:
@@ -284,81 +300,50 @@ class SwarmScheduler:
             detail = f"Scanned: {len(deadlines)} deadlines, {len(followups)} followups, {len(pending_todos)} pending todos."
             self.orchestrator.daily_logger.log_cron("afternoon_deadline_scan", details=detail)
 
-            blocks = [
-                {
-                    "type": "header",
-                    "text": {"type": "plain_text", "text": "🎯 Afternoon Priority & Deadline Scan", "emoji": False},
-                }
-            ]
-            if is_catchup:
-                blocks.append({
-                    "type": "context",
-                    "elements": [{"type": "mrkdwn", "text": "⚡️ _Caught up automatically after host laptop wake._"}],
-                })
-
-            if deadlines:
-                dl_lines = [
-                    f"• *{d.get('course', 'Course')}*: {d.get('item', 'Item')} (Due: *{d.get('due_human', d.get('due', 'N/A'))}*)"
-                    for d in deadlines[:5]
-                ]
-                dl_text = "\n".join(dl_lines)
-            else:
-                dl_text = "✅ No urgent academic deadlines due in the next 48 hours."
-
-            blocks.append({
-                "type": "section",
-                "text": {"type": "mrkdwn", "text": f"*📚 Upcoming CourseWorks Deadlines & Readings:*\n{dl_text}"},
-            })
-
-            # Removed Cold Outreach Follow-ups from Academic Copilot channel to maintain separation of concerns
-
-            if pending_todos:
-                todo_lines = [
-                    f"• [*{t.get('category', 'General').upper()}*] {t.get('title', '')}"
-                    for t in pending_todos[:4]
-                ]
-                blocks.append({
-                    "type": "section",
-                    "text": {"type": "mrkdwn", "text": f"*📋 Top Active Action Items:*\n" + "\n".join(todo_lines)},
-                })
+            scan_payload = SlackCardBuilder.build_deadline_scan_payload(
+                deadlines=deadlines,
+                pending_todos=pending_todos,
+                title="Afternoon Priority & Deadline Scan",
+                is_catchup=is_catchup,
+            )
 
             if self.slack_app:
                 academic_cid = self._resolve_channel("academic-copilot")
                 try:
-                    self.slack_app.client.chat_postMessage(
-                        channel=academic_cid,
-                        blocks=blocks,
-                        text="🎯 Afternoon Academic Deadline Scan",
-                    )
+                    SlackCardBuilder.post_payload(self.slack_app.client, academic_cid, scan_payload)
                     logger.info(f"✅ Delivered afternoon academic deadline scan to channel '{academic_cid}' (#academic-copilot).")
                 except Exception as e:
                     logger.error(f"Failed to post afternoon academic scan to Slack: {e}")
-                    
-                # Send Career Follow-ups to Career Outreach channel
+
+                # Send Career Follow-ups to Career Outreach channel as a clean table card
                 if followups:
-                    fo_lines = [
-                        f"• *{f.get('name', 'Contact')}* @ {f.get('company', 'Company')} (Status: {f.get('status', 'Pending')})"
-                        for f in followups[:4]
-                    ]
-                    career_blocks = [{
-                        "type": "section",
-                        "text": {"type": "mrkdwn", "text": f"*🎯 Cold Outreach Follow-ups Due Today:*\n" + "\n".join(fo_lines)},
-                    }]
+                    career_payload = SlackCardBuilder.build_career_followups_payload(followups)
                     career_cid = self._resolve_channel("career-outreach")
                     try:
-                        self.slack_app.client.chat_postMessage(
-                            channel=career_cid,
-                            blocks=career_blocks,
-                            text="🎯 Afternoon Career Outreach Scan",
-                        )
+                        SlackCardBuilder.post_payload(self.slack_app.client, career_cid, career_payload)
                         logger.info(f"✅ Delivered afternoon career scan to channel '{career_cid}' (#career-outreach).")
                     except Exception as e:
                         logger.error(f"Failed to post afternoon career scan to Slack: {e}")
 
             self.record_job_run("afternoon_deadline_scan", status="success", details=detail)
+            slack_log_router.post_log(
+                category="Deadline Scan",
+                summary="Afternoon priority scan completed",
+                level="info",
+                metrics={"deadlines": len(deadlines), "todos": len(pending_todos), "followups": len(followups)},
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
         except Exception as e:
             logger.error(f"Afternoon deadline scan execution failed: {e}", exc_info=True)
             self.record_job_run("afternoon_deadline_scan", status="error", details=str(e))
+            slack_log_router.post_log(
+                category="Deadline Scan",
+                summary=f"Failed: {str(e)[:200]}",
+                level="error",
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
 
     def trigger_linkedin_suggestion(self, is_catchup: bool = False):
         """Generates and delivers bi-weekly technical LinkedIn post suggestions to #linkedin-content."""
@@ -421,16 +406,25 @@ class SwarmScheduler:
             detail = f"Materials: {new_chunks} new chunks; Calendar: {created_cnt} events created."
             self.orchestrator.daily_logger.log_cron("periodic_courseworks_sync", details=detail)
 
-            if self.slack_app and (created_cnt > 0 or new_chunks > 0):
-                channel_id = self._resolve_channel("academic-copilot")
-                self.slack_app.client.chat_postMessage(
-                    channel=channel_id,
-                    text=f"🔄 *CourseWorks Auto-Sync:* Scraped and indexed {new_chunks} new chunks. Added {created_cnt} new deadlines/readings to Google Calendar.",
-                )
+            slack_log_router.post_log(
+                category="CourseWorks & Calendar Sync",
+                summary="Completed CourseWorks materials scrape and Google Calendar deadline sync",
+                level="success" if (created_cnt > 0 or new_chunks > 0) else "info",
+                metrics={"new_chunks": new_chunks, "calendar_events": created_cnt},
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
             self.record_job_run("periodic_courseworks_sync", status="success", details=detail)
         except Exception as e:
             logger.error(f"Periodic CourseWorks sync failed: {e}")
             self.record_job_run("periodic_courseworks_sync", status="error", details=str(e))
+            slack_log_router.post_log(
+                category="CourseWorks & Calendar Sync",
+                summary=f"Sync failed: {str(e)[:200]}",
+                level="error",
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
 
     def trigger_slack_backfill(self, is_catchup: bool = False):
         """Backfills cross-channel Slack messages into the Swarm vector & conversation memory."""
@@ -439,9 +433,19 @@ class SwarmScheduler:
         if self.slack_app:
             try:
                 res = self.orchestrator.slack_memory.backfill_from_slack(self.slack_app.client, limit_per_channel=20)
-                detail = f"Channels: {res.get('channels_scanned', 0)}, New msgs: {res.get('messages_ingested', 0)}"
+                new_msgs = res.get("messages_ingested", 0)
+                ch_cnt = res.get("channels_scanned", 0)
+                detail = f"Channels: {ch_cnt}, New msgs: {new_msgs}"
                 self.orchestrator.daily_logger.log_cron("periodic_slack_backfill", details=detail)
                 self.record_job_run("periodic_slack_backfill", status="success", details=detail)
+                if new_msgs > 0:
+                    slack_log_router.post_log(
+                        category="Slack Memory Backfill",
+                        summary=f"Indexed {new_msgs} new messages across {ch_cnt} channels",
+                        level="info",
+                        client=self.slack_app.client,
+                        channel_registry=getattr(self.orchestrator, "channel_registry", None),
+                    )
                 logger.info(f"Periodic Slack workspace backfill complete: {detail}")
             except Exception as e:
                 logger.error(f"Periodic Slack backfill failed: {e}")
@@ -587,17 +591,13 @@ class SwarmScheduler:
             from src.agents.ai_radar import AIRadarAgent
             radar_agent = AIRadarAgent()
             briefing = radar_agent.generate_morning_briefing()
-            
-            blocks = SlackCardBuilder.build_ai_radar_newsletter_card(briefing)
+
+            radar_payload = SlackCardBuilder.build_ai_radar_newsletter_payload(briefing, is_catchup=is_catchup)
             radar_cid = self._resolve_channel("ai-radar")
-            
+
             if self.slack_app:
                 try:
-                    self.slack_app.client.chat_postMessage(
-                        channel=radar_cid,
-                        blocks=blocks,
-                        text="📡 AI Radar Technical Digest" if not is_catchup else "📡 AI Radar Technical Digest (Catch-up after wake)"
-                    )
+                    SlackCardBuilder.post_payload(self.slack_app.client, radar_cid, radar_payload)
                     logger.info(f"✅ Delivered AI Radar newsletter to channel '{radar_cid}' (#ai-radar).")
                 except Exception as e:
                     logger.error(f"Failed to deliver AI Radar newsletter to Slack: {e}")
@@ -606,12 +606,19 @@ class SwarmScheduler:
             if hasattr(self.orchestrator, "daily_logger"):
                 self.orchestrator.daily_logger.log_cron("ai_radar_newsletter", details=details)
             self.record_job_run("ai_radar_newsletter", status="success", details=details)
+            slack_log_router.post_log(
+                category="AI Radar",
+                summary="Delivered technical digest to #ai-radar",
+                level="info",
+                client=self.slack_app.client if self.slack_app else None,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
         except Exception as e:
             logger.error(f"AI Radar newsletter execution failed: {e}", exc_info=True)
             self.record_job_run("ai_radar_newsletter", status="error", details=str(e))
 
     def trigger_pre_class_prep_check(self):
-        """Checks for upcoming class sessions in the next 14 hours and posts 3-minute Pre-Class Prep Cards."""
+        """Checks for upcoming class sessions in the next 14 hours and posts minimalist Pre-Class Prep Cards."""
         try:
             sent_keys = set(self._state.get("sent_pre_class_briefs", []))
             items = self.orchestrator.academic_agent.courseworks.get_upcoming_items()
@@ -625,16 +632,29 @@ class SwarmScheduler:
                 key = f"{it.get('course', '')}:{it.get('title', '')}:{it.get('start_at', '')[:10]}"
                 if key in sent_keys:
                     continue
+                course_short = SlackCardBuilder.shorten_course_name(it.get("course", "Course"))
                 brief_res = self.orchestrator.academic_agent.generate_pre_class_brief(
                     course_name=it.get("course", "Course"),
                     session_title=it.get("title", "Class Session"),
                 )
                 if self.slack_app and brief_res.get("text"):
                     acad_cid = self._resolve_channel("academic-copilot")
-                    self.slack_app.client.chat_postMessage(
-                        channel=acad_cid,
-                        text=brief_res["text"],
-                    )
+                    payload = {
+                        "text": f"Pre-Class Brief — {course_short}",
+                        "attachments": [
+                            SlackCardBuilder.accent_card(SlackCardBuilder.COLOR_PRIMARY, [
+                                {
+                                    "type": "context",
+                                    "elements": [{"type": "mrkdwn", "text": f"*Pre-Class Prep*  ·  {course_short}  ·  {it.get('title', 'Session')}"}],
+                                },
+                                {
+                                    "type": "section",
+                                    "text": {"type": "mrkdwn", "text": brief_res["text"][:2900]},
+                                },
+                            ])
+                        ],
+                    }
+                    SlackCardBuilder.post_payload(self.slack_app.client, acad_cid, payload)
                     sent_keys.add(key)
                     sent_now += 1
                 if sent_now >= 2:
@@ -642,12 +662,19 @@ class SwarmScheduler:
             if sent_now > 0:
                 self._state["sent_pre_class_briefs"] = list(sent_keys)[-100:]
                 self._save_state()
+                slack_log_router.post_log(
+                    category="Pre-Class Prep",
+                    summary=f"Posted {sent_now} pre-class brief(s) to #academic-copilot",
+                    level="info",
+                    client=self.slack_app.client if self.slack_app else None,
+                    channel_registry=getattr(self.orchestrator, "channel_registry", None),
+                )
             self.record_job_run("pre_class_prep_briefs", status="success", details=f"Sent {sent_now} pre-class briefs")
         except Exception as e:
             logger.warning(f"Pre-class prep check failed: {e}")
 
     def trigger_meeting_dossier_check(self):
-        """Checks Google Calendar for non-class meetings starting in 15–45 mins and posts a prep dossier."""
+        """Checks Google Calendar for non-class meetings starting in 15–45 mins and posts a lean prep dossier."""
         try:
             sent_keys = set(self._state.get("sent_meeting_dossiers", []))
             events = self.orchestrator.comms_agent.workspace.get_todays_calendar_events()
@@ -656,7 +683,6 @@ class SwarmScheduler:
             for ev in events:
                 title = ev.get("title") or ev.get("summary") or ""
                 t_low = title.lower()
-                # Skip course deadlines/readings/classes/deep work blocks
                 if any(skip in t_low for skip in ["due:", "reading:", "quiz:", "deep work:", "oh", "office hour", "lecture", "session "]):
                     continue
                 st_raw = ev.get("start") or ""
@@ -673,26 +699,53 @@ class SwarmScheduler:
                 dossier = self.orchestrator.comms_agent.generate_meeting_dossier(ev)
                 if self.slack_app and dossier.get("text"):
                     cal_cid = self._resolve_channel("calendar-inbox")
-                    self.slack_app.client.chat_postMessage(
-                        channel=cal_cid,
-                        text=dossier["text"],
-                    )
+                    payload = {
+                        "text": f"Meeting Dossier — {title}",
+                        "attachments": [
+                            SlackCardBuilder.accent_card(SlackCardBuilder.COLOR_INFO, [
+                                {
+                                    "type": "context",
+                                    "elements": [{"type": "mrkdwn", "text": f"*Meeting Dossier*  ·  {title}  ·  Starts in {int(mins_until)}m"}],
+                                },
+                                {
+                                    "type": "section",
+                                    "text": {"type": "mrkdwn", "text": dossier["text"][:2900]},
+                                },
+                            ])
+                        ],
+                    }
+                    SlackCardBuilder.post_payload(self.slack_app.client, cal_cid, payload)
                     sent_keys.add(key)
                     sent_now += 1
             if sent_now > 0:
                 self._state["sent_meeting_dossiers"] = list(sent_keys)[-100:]
                 self._save_state()
+                slack_log_router.post_log(
+                    category="Meeting Dossier",
+                    summary=f"Delivered {sent_now} meeting dossier(s) to #calendar-inbox",
+                    level="info",
+                    client=self.slack_app.client if self.slack_app else None,
+                    channel_registry=getattr(self.orchestrator, "channel_registry", None),
+                )
             self.record_job_run("meeting_dossier_check", status="success", details=f"Sent {sent_now} meeting dossiers")
         except Exception as e:
             logger.warning(f"Meeting dossier check failed: {e}")
 
     def trigger_health_watchdog(self):
-        """Runs the unified HealthWatchdog and alerts Slack if any credential/service is down."""
+        """Runs the unified HealthWatchdog and routes status/alerts cleanly to #argus-logs."""
         try:
             from src.services.health_watchdog import HealthWatchdog
             wd = HealthWatchdog(orchestrator=self.orchestrator)
             client = self.slack_app.client if self.slack_app else None
-            rep = wd.alert_if_degraded(slack_client=client, channel_id=self._resolve_channel("academic-copilot"))
+            rep = wd.alert_if_degraded(slack_client=client)
+            level = "success" if rep.get("overall") == "healthy" else ("error" if rep.get("overall") == "critical" else "warn")
+            slack_log_router.post_log(
+                category="Health Watchdog",
+                summary=f"{rep.get('healthy_count')}/{rep.get('total_count')} services healthy ({rep.get('overall')})",
+                level=level,
+                client=client,
+                channel_registry=getattr(self.orchestrator, "channel_registry", None),
+            )
             self.record_job_run(
                 "health_watchdog",
                 status="success" if rep.get("overall") == "healthy" else "warn",

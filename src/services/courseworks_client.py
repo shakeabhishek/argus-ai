@@ -147,31 +147,32 @@ class CourseWorksClient:
         return bool(self.api_token or self.session_cookie)
 
     def _notify_slack_auth_failure(self, status_code: int, endpoint: str, detail: str) -> None:
-        """Posts a rate-limited Slack alert to #academic-copilot when the CourseWorks token fails auth (401/403)."""
+        """Posts a rate-limited Slack alert to #argus-logs (falling back to #academic-copilot if unset) on 401/403."""
         import time
         now_ts = time.time()
         # Rate-limit alerts to at most once every 6 hours
         if now_ts - self._last_alert_ts < 6 * 3600:
             return
-        bot_token = config.SLACK_BOT_TOKEN
-        channel_id = os.getenv("SLACK_CHANNEL_ID_ACADEMIC") or f"#{config.SLACK_CHANNEL_ACADEMIC}"
-        if not bot_token:
+        if not config.SLACK_BOT_TOKEN:
             return
         try:
-            from slack_sdk import WebClient
-            client = WebClient(token=bot_token)
-            client.chat_postMessage(
-                channel=channel_id,
-                text=(
-                    f"🔑 *CourseWorks Authentication Alert (`HTTP {status_code}`)*\n\n"
-                    f"Argus received `{status_code}` from CourseWorks on `{endpoint}`.\n"
-                    f"• *Error:* `{detail}`\n"
-                    f"• *Action Needed:* Your `COURSEWORKS_API_TOKEN` (or browser session cookie) may have expired or been revoked. "
-                    f"Generate a new Canvas Access Token in CourseWorks (*Account → Settings → Approved Integrations*) and update `.env`, then restart `argus-core`."
+            from src.gateway.slack_logger import slack_log_router
+            fallback_ch = os.getenv("SLACK_CHANNEL_ID_ACADEMIC") or f"#{config.SLACK_CHANNEL_ACADEMIC}"
+            sent = slack_log_router.post_log(
+                category="CourseWorks Auth",
+                summary=f"Token rejected with HTTP {status_code} on `{endpoint}`",
+                level="critical",
+                details=(
+                    f"*Error:* `{detail}`\n"
+                    f"*Fix:* Generate a new Canvas Access Token (*Account → Settings → Approved Integrations*), "
+                    f"update `COURSEWORKS_API_TOKEN` in `.env`, and restart `argus-core`."
                 ),
+                metrics={"status": status_code},
+                fallback_channel=fallback_ch,
             )
-            self._last_alert_ts = now_ts
-            logger.info(f"Sent CourseWorks auth failure ({status_code}) alert to Slack ({channel_id}).")
+            if sent:
+                self._last_alert_ts = now_ts
+                logger.info(f"Sent CourseWorks auth failure ({status_code}) alert to Slack.")
         except Exception as notify_err:
             logger.warning(f"Failed to send CourseWorks auth alert to Slack: {notify_err}")
 

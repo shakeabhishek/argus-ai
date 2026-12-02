@@ -10,6 +10,7 @@ from config import config
 from src.orchestrator.chief_of_staff import ChiefOfStaff
 from src.orchestrator.state_graph import ArgusStateGraph
 from src.gateway.ui_cards import SlackCardBuilder
+from src.gateway.slack_logger import slack_log_router
 from src.utils.slack_formatter import SlackFormatter
 
 logger = logging.getLogger(__name__)
@@ -28,6 +29,7 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
         from slack_bolt import App, Assistant
 
         app = App(token=config.SLACK_BOT_TOKEN)
+        slack_log_router.set_client(app.client)
         if orchestrator is None:
             orchestrator = ChiefOfStaff()
         graph = ArgusStateGraph(orchestrator)
@@ -406,18 +408,18 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 formatted_text = SlackFormatter.format_for_slack(response.get("text", "Done."))
                 clean_reply = clean_thread_reply_text(formatted_text)
                 blocks = clean_blocks_mentions(response.get("blocks"))
+                attachments = response.get("attachments")
 
-                say_res = None
+                post_kwargs: Dict[str, Any] = {"text": clean_reply, "thread_ts": thread_ts}
+                if blocks:
+                    post_kwargs["blocks"] = blocks
+                if attachments:
+                    post_kwargs["attachments"] = attachments
+
                 if say:
-                    if blocks:
-                        say_res = say(text=clean_reply, blocks=blocks, thread_ts=thread_ts)
-                    else:
-                        say_res = say(text=clean_reply, thread_ts=thread_ts)
+                    say_res = say(**post_kwargs)
                 else:
-                    if blocks:
-                        say_res = client.chat_postMessage(channel=channel_id, text=clean_reply, blocks=blocks, thread_ts=thread_ts)
-                    else:
-                        say_res = client.chat_postMessage(channel=channel_id, text=clean_reply, thread_ts=thread_ts)
+                    say_res = client.chat_postMessage(channel=channel_id, **post_kwargs)
 
                 upload_response_files(client, channel_id, response.get("file_paths"), thread_ts=thread_ts)
 
@@ -500,10 +502,13 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 formatted_text = SlackFormatter.format_for_slack(response.get("text", "Done."))
                 clean_reply = clean_thread_reply_text(formatted_text)
                 blocks = clean_blocks_mentions(response.get("blocks"))
+                attachments = response.get("attachments")
+                post_kwargs: Dict[str, Any] = {"text": clean_reply}
                 if blocks:
-                    say(text=clean_reply, blocks=blocks)
-                else:
-                    say(text=clean_reply)
+                    post_kwargs["blocks"] = blocks
+                if attachments:
+                    post_kwargs["attachments"] = attachments
+                say(**post_kwargs)
             finally:
                 set_status(status="")
 
@@ -614,11 +619,13 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 formatted_text = SlackFormatter.format_for_slack(response.get("text", "Task completed."))
                 clean_reply = clean_thread_reply_text(formatted_text)
                 blocks = clean_blocks_mentions(response.get("blocks"))
-                say_res = None
+                attachments = response.get("attachments")
+                post_kwargs: Dict[str, Any] = {"text": clean_reply, "thread_ts": thread_ts}
                 if blocks:
-                    say_res = say(text=clean_reply, blocks=blocks, thread_ts=thread_ts)
-                else:
-                    say_res = say(text=clean_reply, thread_ts=thread_ts)
+                    post_kwargs["blocks"] = blocks
+                if attachments:
+                    post_kwargs["attachments"] = attachments
+                say_res = say(**post_kwargs)
 
                 upload_response_files(client, channel_id, response.get("file_paths"), thread_ts=thread_ts)
 

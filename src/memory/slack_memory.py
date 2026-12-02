@@ -91,6 +91,11 @@ class SlackWorkspaceMemory:
         if channel_id and clean_channel != "general":
             self.channel_registry.register_channel_id(channel_id, clean_channel)
 
+        # Never pollute conversation memory with operational log channel dumps
+        logs_ch = (getattr(config, "SLACK_CHANNEL_LOGS", "argus-logs") or "argus-logs").lstrip("#").lower()
+        if clean_channel in {logs_ch, "argus-logs", "system-logs", "bot-logs"}:
+            return False
+
         # Cache user name
         if user_id and user_name:
             self.user_names_cache[user_id] = user_name

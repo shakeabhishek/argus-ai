@@ -1397,12 +1397,29 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         target_course_check = self._resolve_target_course(user_prompt, context)
         target_doc_check = self._resolve_target_document(user_prompt, context, target_course=target_course_check)
         if not target_course_check and not target_doc_check and any(w in p_lower for w in ["deadline", "deadlines", "due", "milestone", "todo", "todos"]):
+            from src.gateway.ui_cards import SlackCardBuilder
             self.report_status(context, "Checking CourseWorks deadlines...")
-            summary = self.format_deadlines_summary(query=user_prompt)
+            all_dl = self.get_upcoming_deadlines()
+            if "today" in p_lower:
+                filtered_dl = [d for d in all_dl if "today" in (d.get("due_human") or "").lower() or "overdue" in (d.get("due_human") or "").lower()]
+                card_title = "Deadlines Due Today"
+            elif "tomorrow" in p_lower:
+                filtered_dl = [d for d in all_dl if "tomorrow" in (d.get("due_human") or "").lower()]
+                card_title = "Deadlines Due Tomorrow"
+            else:
+                filtered_dl = all_dl
+                card_title = "Upcoming Deadlines"
+            payload = SlackCardBuilder.build_deadline_scan_payload(
+                deadlines=filtered_dl,
+                pending_todos=None,
+                title=card_title,
+            )
             return {
                 "agent": self.name,
-                "text": summary,
-                "deadlines": self.get_upcoming_deadlines(),
+                "text": payload["text"],
+                "blocks": payload.get("blocks"),
+                "attachments": payload.get("attachments"),
+                "deadlines": filtered_dl,
             }
 
         # Case 4: Materials inventory / listing questions

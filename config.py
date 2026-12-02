@@ -35,6 +35,7 @@ class Config:
     SLACK_CHANNEL_ACADEMIC: str = os.getenv("SLACK_CHANNEL_ACADEMIC", "academic-copilot")
     SLACK_CHANNEL_CALENDAR: str = os.getenv("SLACK_CHANNEL_CALENDAR", "calendar-inbox")
     SLACK_CHANNEL_LINKEDIN: str = os.getenv("SLACK_CHANNEL_LINKEDIN", "linkedin-content")
+    SLACK_CHANNEL_LOGS: str = os.getenv("SLACK_CHANNEL_LOGS", "argus-logs")
 
     # Timezone
     USER_TIMEZONE: str = os.getenv("USER_TIMEZONE", "America/New_York")
