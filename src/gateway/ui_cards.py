@@ -426,6 +426,79 @@ class SlackCardBuilder:
         return conf_rows
 
     @classmethod
+    def _build_schedule_cards(
+        cls,
+        enriched: List[Dict[str, Any]],
+        date_label: str,
+        due_header_label: str = "Due Today",
+        multi_day: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Builds sleek color-accented rich_text native Slack tables (Schedule Indigo + Due Amber) with zero fake loading spinners."""
+        meetings = [e for e in enriched if not e["is_deadline"]]
+        reminders = [e for e in enriched if e["is_deadline"]]
+        attachments: List[Dict[str, Any]] = []
+
+        # 1. Meetings & Classes Table (Indigo)
+        if meetings:
+            rows = []
+            join_buttons = []
+            for m in meetings[:14]:
+                day_prefix = f"{m['start_dt'].strftime('%a %b %d')} · " if (multi_day and m.get("start_dt")) else ""
+                status_tag = " (Live)" if m["tl_status"] == "in_progress" else ""
+                time_cell = cls._rt_cell(f"{day_prefix}{m['time_lbl']}{status_tag}", code=True, max_len=34)
+                event_cell = cls._rt_cell(m["title"], bold=True, max_len=64)
+                right_txt = m["loc_lbl"] if m["loc_lbl"] != "—" else m["context"]
+                loc_cell = cls._rt_cell(right_txt, url=m["video_url"] if m["loc_lbl"] != "—" else "", max_len=24)
+                rows.append([time_cell, event_cell, loc_cell])
+                if m["video_url"] and len(join_buttons) < 3:
+                    join_buttons.append({
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": f"Join {m['title'][:18]} ↗", "emoji": False},
+                        "url": m["video_url"],
+                    })
+
+            meet_blocks: List[Dict[str, Any]] = [
+                {"type": "context", "elements": [{"type": "mrkdwn", "text": f"*Schedule*  ·  {date_label}  ·  {len(meetings)} session{'s' if len(meetings) != 1 else ''}"}]},
+                cls.build_native_table(["Time", "Event", "Location / Course"], rows, ["left", "left", "right"], [False, True, False]),
+            ]
+            if join_buttons:
+                meet_blocks.append({"type": "actions", "elements": join_buttons})
+            attachments.append(cls.accent_card(cls.COLOR_PRIMARY, meet_blocks, fallback=f"Schedule — {date_label}"))
+        elif not reminders:
+            attachments.append(cls.accent_card(
+                cls.COLOR_SUCCESS,
+                [{"type": "section", "text": {"type": "mrkdwn", "text": f"*Clear Schedule* — Nothing booked for {date_label}."}}],
+                fallback=f"Clear schedule for {date_label}",
+            ))
+
+        # 2. Due Reminders & Deliverables on Calendar (Amber)
+        if reminders:
+            rem_rows = []
+            for r in reminders[:12]:
+                day_prefix = f"{r['start_dt'].strftime('%a %b %d')} · " if (multi_day and r.get("start_dt")) else ""
+                if "–" in r["time_lbl"]:
+                    st_p, en_p = [p.strip() for p in r["time_lbl"].split("–", 1)]
+                    ap_m = re.search(r"\b(AM|PM)\b", en_p)
+                    t_show = f"{st_p} {ap_m.group(1)}" if (ap_m and not any(x in st_p for x in ("AM", "PM"))) else st_p
+                else:
+                    t_show = r["time_lbl"]
+                rem_rows.append([
+                    cls._rt_cell(r["title"], bold=True, max_len=64),
+                    cls._rt_cell(r["context"], max_len=24),
+                    cls._rt_cell(f"{day_prefix}{t_show}", code=True, max_len=24),
+                ])
+            attachments.append(cls.accent_card(
+                cls.COLOR_UPCOMING,
+                [
+                    {"type": "context", "elements": [{"type": "mrkdwn", "text": f"*{due_header_label}*  ·  {len(rem_rows)} item{'s' if len(rem_rows) != 1 else ''}"}]},
+                    cls.build_native_table(["Deliverable", "Course", "Time"], rem_rows, ["left", "left", "right"], [True, False, False]),
+                ],
+                fallback=f"{due_header_label} ({len(rem_rows)})",
+            ))
+
+        return attachments
+
+    @classmethod
     def build_agenda_payload(
         cls,
         agenda_items: List[Dict[str, Any]],
@@ -434,7 +507,7 @@ class SlackCardBuilder:
         target_date: Any = None,
         days: int = 1,
     ) -> Dict[str, Any]:
-        """Builds the Interactive Day/Multi-Day Timeline Agenda widget (`layout` KPI strip + `plan` Timeline + quick-join)."""
+        """Builds the Minimalist Agenda Dashboard (`layout` KPI strip + color-accented `rich_text` native tables)."""
         from datetime import timedelta
         tz = ZoneInfo("America/New_York")
         now_local = datetime.now(tz)
@@ -461,6 +534,7 @@ class SlackCardBuilder:
         conf_rows = cls._filter_real_conflicts(conflicts_data)
 
         top_blocks: List[Dict[str, Any]] = [
+            {"type": "header", "text": {"type": "plain_text", "text": hdr, "emoji": False}},
             cls.build_kpi_layout(
                 hdr,
                 [
@@ -471,27 +545,13 @@ class SlackCardBuilder:
             ),
         ]
 
-        if enriched:
-            top_blocks.append(cls._build_timeline_plan_block(enriched, current_date_str, multi_day=(span_days > 1)))
-        else:
-            top_blocks.append({
-                "type": "section",
-                "text": {"type": "mrkdwn", "text": f"Clear schedule for {current_date_str}."},
-            })
+        attachments = cls._build_schedule_cards(
+            enriched,
+            date_label=current_date_str,
+            due_header_label=due_kpi_lbl,
+            multi_day=(span_days > 1),
+        )
 
-        # Quick-join video buttons for meetings with Zoom/Meet links
-        join_buttons = []
-        for m in meetings:
-            if m["video_url"] and len(join_buttons) < 3:
-                join_buttons.append({
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": f"Join {m['title'][:18]} ↗", "emoji": False},
-                    "url": m["video_url"],
-                })
-        if join_buttons:
-            top_blocks.append({"type": "actions", "elements": join_buttons})
-
-        attachments: List[Dict[str, Any]] = []
         if conf_rows:
             attachments.append(cls.accent_card(
                 cls.COLOR_URGENT,
@@ -509,7 +569,7 @@ class SlackCardBuilder:
         }
 
     # ------------------------------------------------------------------
-    # 2. Morning Calendar & Priority Inbox (`layout` + `plan` + `carousel`)
+    # 2. Morning Calendar & Priority Inbox (`layout` + rich tables + `carousel`)
     # ------------------------------------------------------------------
 
     @classmethod
@@ -520,7 +580,7 @@ class SlackCardBuilder:
         conflicts_data: Optional[Dict[str, Any]] = None,
         is_catchup: bool = False,
     ) -> Dict[str, Any]:
-        """Minimalist Morning Brief combining Day Timeline (`plan`) + swipeable Priority Inbox (`carousel`)."""
+        """Minimalist Morning Brief combining `layout` KPI strip + `rich_text` Schedule Tables + swipeable Inbox `carousel`."""
         tz = ZoneInfo("America/New_York")
         current_date_str = datetime.now(tz).strftime("%A, %b %d")
         enriched = cls._enrich_events(agenda_items)
@@ -532,6 +592,7 @@ class SlackCardBuilder:
         conf_rows = cls._filter_real_conflicts(conflicts_data)
 
         top_blocks: List[Dict[str, Any]] = [
+            {"type": "header", "text": {"type": "plain_text", "text": f"Daily Brief — {current_date_str}", "emoji": False}},
             cls.build_kpi_layout(
                 f"Daily Brief — {current_date_str}",
                 [
@@ -539,7 +600,7 @@ class SlackCardBuilder:
                     ("Priority Mail", str(len(priority))),
                     ("Muted", str(muted_count)),
                 ],
-            )
+            ),
         ]
         if is_catchup:
             top_blocks.append({
@@ -547,10 +608,12 @@ class SlackCardBuilder:
                 "elements": [{"type": "mrkdwn", "text": "Caught up automatically after host wake."}],
             })
 
-        if enriched:
-            top_blocks.append(cls._build_timeline_plan_block(enriched, current_date_str))
-        else:
-            top_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "Clear calendar today."}})
+        attachments: List[Dict[str, Any]] = cls._build_schedule_cards(
+            enriched,
+            date_label=current_date_str,
+            due_header_label="Due Today",
+            multi_day=False,
+        )
 
         # Swipeable Carousel of Priority Inbox Cards!
         if priority:
@@ -610,7 +673,6 @@ class SlackCardBuilder:
             top_blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": f"*Priority Inbox*  ·  Swipe cards ({len(carousel_cards)})"}]})
             top_blocks.append({"type": "carousel", "elements": carousel_cards})
 
-        attachments: List[Dict[str, Any]] = []
         if conf_rows:
             attachments.append(cls.accent_card(
                 cls.COLOR_URGENT,
