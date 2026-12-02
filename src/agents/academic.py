@@ -1488,22 +1488,13 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         
         # If no specific course matched, show everything
         display = filtered if filtered else all_files
-        
-        lines = ["📚 *Indexed CourseWorks Materials in Qdrant:*\n"]
-        for course, subfolders in sorted(display.items()):
-            total_files = sum(len(files) for files in subfolders.values())
-            lines.append(f"*{course}* ({total_files} files)")
-            for folder, files in sorted(subfolders.items()):
-                lines.append(f"  📁 `{folder}/` ({len(files)} files)")
-                for f in sorted(files)[:6]:
-                    lines.append(f"    • {f}")
-                if len(files) > 6:
-                    lines.append(f"    _...and {len(files) - 6} more_")
-            lines.append("")
-        
+
+        from src.gateway.ui_cards import SlackCardBuilder
+        payload = SlackCardBuilder.build_materials_inventory_payload(display)
         return {
             "agent": self.name,
-            "text": "\n".join(lines),
+            "text": payload["text"],
+            "attachments": payload.get("attachments"),
             "materials": {c: {f: list(fls) for f, fls in subs.items()} for c, subs in display.items()},
         }
 

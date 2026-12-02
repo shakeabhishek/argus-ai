@@ -410,11 +410,16 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 blocks = clean_blocks_mentions(response.get("blocks"))
                 attachments = response.get("attachments")
 
-                post_kwargs: Dict[str, Any] = {"text": clean_reply, "thread_ts": thread_ts}
+                post_kwargs: Dict[str, Any] = {"thread_ts": thread_ts}
                 if blocks:
                     post_kwargs["blocks"] = blocks
+                    post_kwargs["text"] = clean_reply
                 if attachments:
                     post_kwargs["attachments"] = attachments
+                    if not blocks:
+                        post_kwargs["text"] = ""
+                if "text" not in post_kwargs:
+                    post_kwargs["text"] = clean_reply
 
                 if say:
                     say_res = say(**post_kwargs)
@@ -503,11 +508,16 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 clean_reply = clean_thread_reply_text(formatted_text)
                 blocks = clean_blocks_mentions(response.get("blocks"))
                 attachments = response.get("attachments")
-                post_kwargs: Dict[str, Any] = {"text": clean_reply}
+                post_kwargs: Dict[str, Any] = {}
                 if blocks:
                     post_kwargs["blocks"] = blocks
+                    post_kwargs["text"] = clean_reply
                 if attachments:
                     post_kwargs["attachments"] = attachments
+                    if not blocks:
+                        post_kwargs["text"] = ""
+                if "text" not in post_kwargs:
+                    post_kwargs["text"] = clean_reply
                 say(**post_kwargs)
             finally:
                 set_status(status="")
@@ -620,11 +630,16 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 clean_reply = clean_thread_reply_text(formatted_text)
                 blocks = clean_blocks_mentions(response.get("blocks"))
                 attachments = response.get("attachments")
-                post_kwargs: Dict[str, Any] = {"text": clean_reply, "thread_ts": thread_ts}
+                post_kwargs: Dict[str, Any] = {"thread_ts": thread_ts}
                 if blocks:
                     post_kwargs["blocks"] = blocks
+                    post_kwargs["text"] = clean_reply
                 if attachments:
                     post_kwargs["attachments"] = attachments
+                    if not blocks:
+                        post_kwargs["text"] = ""
+                if "text" not in post_kwargs:
+                    post_kwargs["text"] = clean_reply
                 say_res = say(**post_kwargs)
 
                 upload_response_files(client, channel_id, response.get("file_paths"), thread_ts=thread_ts)

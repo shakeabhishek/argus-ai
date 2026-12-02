@@ -185,8 +185,8 @@ class SlackLogRouter:
         try:
             cli.chat_postMessage(
                 channel=target_cid,
-                text=f"[{category}] {summary}",
-                attachments=[{"color": color, "blocks": blocks}],
+                text="",
+                attachments=[{"color": color, "fallback": f"[{category}] {summary}", "blocks": blocks}],
             )
             return True
         except Exception as e:

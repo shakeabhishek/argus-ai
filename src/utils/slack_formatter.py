@@ -113,10 +113,30 @@ class SlackFormatter:
         s = re.sub(r"\s+", " ", s).strip()
         return f"`{s}`"
 
+    # Decorative pictographs/emojis to strip for minimalist Slack typography
+    _EMOJI_PATTERN = re.compile(
+        r"[\U0001F300-\U0001FAFF\u2600-\u26FF\u2700-\u27BF\uFE0F\u200D]+"
+    )
+
     @classmethod
-    def format_for_slack(cls, text: Optional[str]) -> str:
+    def strip_decorative_emojis(cls, text: str) -> str:
+        """Removes decorative emojis while preserving clean typography, math symbols, arrows, and bullets."""
         if not text:
             return ""
+        cleaned = cls._EMOJI_PATTERN.sub("", text)
+        # Clean up double spaces or leading spaces left behind after stripping emojis
+        cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+        cleaned = re.sub(r"^([•◦]\s*)\s+", r"\1", cleaned, flags=re.MULTILINE)
+        cleaned = re.sub(r"^\s+([*A-Za-z0-9`\[])", r"\1", cleaned, flags=re.MULTILINE)
+        return cleaned
+
+    @classmethod
+    def format_for_slack(cls, text: Optional[str], keep_markdown_tables: bool = False) -> str:
+        if not text:
+            return ""
+
+        # 0. Strip decorative emojis for clean, minimalist typography
+        text = cls.strip_decorative_emojis(text)
 
         # 1. Protect fenced code blocks (```...```) before table conversion
         code_blocks = []
@@ -126,9 +146,10 @@ class SlackFormatter:
 
         text = re.sub(r"```[\s\S]*?```", _stash_code_block, text)
 
-        # 2. Convert Markdown pipe tables into aligned monospace code blocks
-        text = cls._convert_markdown_tables(text)
-        text = re.sub(r"```[\s\S]*?```", _stash_code_block, text)
+        # 2. Convert Markdown pipe tables into aligned monospace code blocks (unless caller converts to native Slack tables)
+        if not keep_markdown_tables:
+            text = cls._convert_markdown_tables(text)
+            text = re.sub(r"```[\s\S]*?```", _stash_code_block, text)
 
         # 3. Convert inline LaTeX ($...$) into clean Unicode inline code (avoiding currency like $50 and $100)
         def _inline_math_replacer(match):

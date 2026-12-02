@@ -28,30 +28,49 @@ Your objectives:
         return self.workspace.get_todays_calendar_events()
 
     def format_schedule_briefing(self) -> str:
-        """Formats today's agenda with meeting conflicts and tight turnaround warnings."""
+        """Formats today's agenda cleanly (chronologically sorted, 12h time, no emoji clutter)."""
+        from src.gateway.ui_cards import SlackCardBuilder
         events = self.workspace.get_todays_calendar_events()
         analysis = self.workspace.analyze_calendar_schedule(events)
 
-        lines = ["📅 *Today's Google Calendar Agenda:*\n"]
+        enriched = []
         for ev in events:
-            time_label = ev.get("time_human") or f"{ev.get('start', '')[11:16]} - {ev.get('end', '')[11:16]}"
-            location = f"({ev['location']})" if ev.get("location") else ""
-            meet = f"<{ev['meet_link']}|Join Meet>" if ev.get("meet_link") else ""
-            lines.append(f"• *{time_label}*: *{ev['title']}* {location} {meet}")
+            sort_ts, time_lbl = SlackCardBuilder.format_event_time(ev)
+            title, ctx_short, _ = SlackCardBuilder.clean_event_title(ev.get("title") or ev.get("summary") or "Event")
+            loc_lbl, video_url = SlackCardBuilder.clean_location(ev)
+            enriched.append((sort_ts, time_lbl, title, ctx_short, loc_lbl, video_url))
+        enriched.sort(key=lambda x: x[0])
 
-        # Add conflict warnings
+        lines = ["*Today's Schedule*"]
+        for _, time_lbl, title, ctx_short, loc_lbl, video_url in enriched:
+            meta = loc_lbl if loc_lbl != "—" else ctx_short
+            link = f" · <{video_url}|Join>" if video_url else ""
+            lines.append(f"• `{time_lbl}`  {title} ({meta}){link}")
+
         if analysis["conflicts"]:
-            lines.append("\n🚨 *OVERLAPPING MEETING CONFLICTS:*")
+            lines.append("\n*Schedule Overlaps*")
             for c in analysis["conflicts"]:
-                lines.append(f"  ⚠️ Conflict: *{c['event_a']}* overlaps with *{c['event_b']}* by {c['overlap_minutes']:.0f} mins!")
-
-        # Add tight turnaround warnings
-        if analysis["tight_turnarounds"]:
-            lines.append("\n⚠️ *TIGHT TURNAROUND ALERTS (< 10 min buffer):*")
-            for t in analysis["tight_turnarounds"]:
-                lines.append(f"  • *{t['from_event']}* ➔ *{t['to_event']}* ({t['buffer_minutes']:.0f} min buffer)")
+                ta, _, dla = SlackCardBuilder.clean_event_title(c["event_a"])
+                tb, _, dlb = SlackCardBuilder.clean_event_title(c["event_b"])
+                if dla and dlb:
+                    continue
+                lines.append(f"• {ta} / {tb} ({c['overlap_minutes']:.0f}m overlap)")
 
         return "\n".join(lines)
+
+    def get_agenda_response(self) -> Dict[str, Any]:
+        """Returns a structured minimalist native-table Slack payload for today's schedule."""
+        from src.gateway.ui_cards import SlackCardBuilder
+        events = self.workspace.get_todays_calendar_events()
+        analysis = self.workspace.analyze_calendar_schedule(events)
+        payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis)
+        return {
+            "agent": self.name,
+            "text": payload["text"],
+            "blocks": payload.get("blocks"),
+            "attachments": payload.get("attachments"),
+            "events": events,
+        }
 
     def format_inbox_briefing(self) -> str:
         """Categorizes Gmail unread messages and displays priority threads."""
@@ -589,17 +608,15 @@ Your objectives:
                 return self.mark_email_as_read(found_id)
             return self.mark_processed_emails_as_read()
 
-        # Check for explicit full schedule / agenda requests first (e.g. "show my calendar agenda for today")
+        # Check for explicit full schedule / agenda requests first (e.g. "what's on my agenda today?")
         is_explicit_agenda_request = any(phrase in p_lower for phrase in [
-            "calendar agenda", "today's agenda", "show agenda", "show my calendar", "schedule briefing", "my agenda", "daily agenda"
+            "calendar agenda", "today's agenda", "todays agenda", "show agenda", "show my calendar",
+            "schedule briefing", "my agenda", "daily agenda", "agenda today", "agenda for today",
+            "schedule today", "schedule for today", "what's on my calendar", "whats on my calendar",
         ])
         if is_explicit_agenda_request:
-            sched_text = self.format_schedule_briefing()
-            return {
-                "agent": self.name,
-                "text": sched_text,
-                "events": self.workspace.get_todays_calendar_events(),
-            }
+            self.report_status(context, "Building schedule table...")
+            return self.get_agenda_response()
 
         # Case 1: Conversational Q&A about calendar events, schedule, provenance, or emails
         # (e.g. "what is the coffee with Sarah event?", "why did you schedule it?", "where is it from?", "who is Sarah?", "when is my meeting?")
@@ -610,42 +627,45 @@ Your objectives:
         if is_conversational_qa:
             return self.answer_calendar_or_comms_question(user_prompt, context=context)
 
-        # Case 2: Email triage / unread messages explicitly (with interactive Slack Approve/Snooze/Archive buttons)
+        # Case 2: Email triage / unread messages explicitly (native-table minimalist widget + Approve/Snooze/Archive buttons)
         if any(w in p_lower for w in ["email", "inbox", "gmail", "unread", "messages", "triage", "sweep"]):
             from src.gateway.ui_cards import SlackCardBuilder
             self.report_status(context, "Triaging inbox & drafting replies...")
             triage = self.get_triaged_inbox_with_drafts()
             agenda = self.workspace.get_todays_calendar_events()
-            blocks = SlackCardBuilder.build_calendar_morning_card(agenda, inbox_triage=triage)
-            inbox_text = self.format_inbox_briefing()
+            analysis = self.workspace.analyze_calendar_schedule(agenda)
+            payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage, conflicts_data=analysis)
             return {
                 "agent": self.name,
-                "text": inbox_text,
-                "blocks": blocks,
+                "text": payload["text"],
+                "blocks": payload.get("blocks"),
+                "attachments": payload.get("attachments"),
                 "triage": triage,
             }
 
         # Case 3: Explicit schedule briefing / agenda overview
         if any(w in p_lower for w in ["agenda", "schedule", "calendar", "meetings", "free time", "conflicts", "overview"]):
-            sched_text = self.format_schedule_briefing()
-            return {
-                "agent": self.name,
-                "text": sched_text,
-                "events": self.workspace.get_todays_calendar_events(),
-            }
+            self.report_status(context, "Building schedule table...")
+            return self.get_agenda_response()
 
         # Case 4: Draft reply
         if any(w in p_lower for w in ["reply", "respond", "draft email"]):
             draft_res = self.draft_reply_to_email("email_202", custom_note=user_prompt)
             return draft_res
 
-        # Default: Full Daily Comms Briefing
-        full_text = self.format_full_briefing()
+        # Default: Full Daily Comms Briefing (minimalist native-table widget)
+        from src.gateway.ui_cards import SlackCardBuilder
+        agenda = self.workspace.get_todays_calendar_events()
+        analysis = self.workspace.analyze_calendar_schedule(agenda)
+        triage = self.workspace.triage_inbox()
+        payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage, conflicts_data=analysis)
         return {
             "agent": self.name,
-            "text": full_text,
-            "agenda": self.workspace.get_todays_calendar_events(),
-            "triage": self.workspace.triage_inbox(),
+            "text": payload["text"],
+            "blocks": payload.get("blocks"),
+            "attachments": payload.get("attachments"),
+            "agenda": agenda,
+            "triage": triage,
         }
 
     def answer_calendar_or_comms_question(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -182,71 +182,30 @@ Operational Rules & Learnings:
             text = re.sub(r"```(?:latex|math)\s*\n(.*?)\n```", latex_replacer, text, flags=re.DOTALL)
             text = re.sub(r"\$\$\s*(.*?)\s*\$\$", latex_replacer, text, flags=re.DOTALL)
 
-            res["text"] = SlackFormatter.format_for_slack(text)
-            
-            if blocks:
-                # Slack section mrkdwn text has a 3000-char limit; split cleanly on paragraph boundaries outside code blocks
-                formatted_body = res["text"] or " "
-                final_blocks = []
-                if len(formatted_body) <= 2950:
-                    final_blocks.append({
-                        "type": "section",
-                        "text": {
-                            "type": "mrkdwn",
-                            "text": formatted_body
-                        }
-                    })
-                else:
-                    paragraphs = formatted_body.split("\n\n")
-                    current_chunk = ""
-                    for p in paragraphs:
-                        candidate = f"{current_chunk}\n\n{p}" if current_chunk else p
-                        if len(candidate) <= 2900:
-                            current_chunk = candidate
-                        else:
-                            if current_chunk:
-                                final_blocks.append({
-                                    "type": "section",
-                                    "text": {"type": "mrkdwn", "text": current_chunk}
-                                })
-                            current_chunk = p[:2900]
-                    if current_chunk:
-                        final_blocks.append({
-                            "type": "section",
-                            "text": {"type": "mrkdwn", "text": current_chunk}
-                        })
-                final_blocks.extend(blocks)
-                res["blocks"] = final_blocks
+            raw_after_visuals = text
+            res["text"] = SlackFormatter.format_for_slack(raw_after_visuals)
 
-            # Attach minimalist Langfuse feedback buttons if a trace_id was captured and no custom attachments exist
+            from src.gateway.ui_cards import SlackCardBuilder
             trace_id = res.get("trace_id")
-            if trace_id and not res.get("attachments"):
-                from src.gateway.ui_cards import SlackCardBuilder
-                fb_block = SlackCardBuilder.build_feedback_actions_block(trace_id)
-                existing_blocks = res.get("blocks")
-                if existing_blocks and isinstance(existing_blocks, list):
-                    if not any(b.get("type") == "actions" and str(b.get("block_id", "")).startswith("argus_fb_") for b in existing_blocks):
-                        existing_blocks.append(fb_block)
-                elif res.get("text"):
-                    formatted_body = res["text"]
-                    fb_blocks = []
-                    if len(formatted_body) <= 2950:
-                        fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": formatted_body}})
-                    else:
-                        paragraphs = formatted_body.split("\n\n")
-                        cur = ""
-                        for p in paragraphs:
-                            cand = f"{cur}\n\n{p}" if cur else p
-                            if len(cand) <= 2900:
-                                cur = cand
-                            else:
-                                if cur:
-                                    fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
-                                cur = p[:2900]
-                        if cur:
-                            fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
-                    fb_blocks.append(fb_block)
-                    res["blocks"] = fb_blocks
+            has_custom_ui = bool(res.get("blocks") or res.get("attachments"))
+
+            if has_custom_ui:
+                if blocks and res.get("blocks"):
+                    res["blocks"].extend(blocks)
+                if trace_id and res.get("blocks") and not res.get("attachments"):
+                    fb_block = SlackCardBuilder.build_feedback_actions_block(trace_id)
+                    if not any(b.get("type") == "actions" and str(b.get("block_id", "")).startswith("argus_fb_") for b in res["blocks"]):
+                        res["blocks"].append(fb_block)
+            elif res.get("text"):
+                # Universal minimalist UI wrapper: guarantees EVERY Argus output renders as a clean,
+                # color-accented Slack card with zero decorative emojis and native Slack tables.
+                card_payload = SlackCardBuilder.build_universal_response_payload(
+                    agent_name=res.get("agent", "Argus"),
+                    raw_text=raw_after_visuals,
+                    trace_id=trace_id,
+                    extra_blocks=blocks or None,
+                )
+                res["attachments"] = card_payload["attachments"]
 
         return res
 

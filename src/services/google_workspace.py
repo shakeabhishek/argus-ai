@@ -527,8 +527,10 @@ class GoogleWorkspaceClient:
         }
 
     def get_todays_calendar_events(self) -> List[Dict[str, Any]]:
-        """Retrieves today's calendar events from the primary Google Calendar."""
-        now = datetime.now(timezone.utc)
+        """Retrieves today's calendar events in the user's local timezone (America/New_York)."""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
+        now = datetime.now(tz)
         start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         end_of_day = now.replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
 
@@ -558,7 +560,7 @@ class GoogleWorkspaceClient:
                             "title": item.get("summary", "Untitled Event"),
                             "start": start,
                             "end": end,
-                            "location": item.get("location") or item.get("hangoutLink") or "No location",
+                            "location": item.get("location") or item.get("hangoutLink") or "",
                             "description": item.get("description", ""),
                             "meet_link": item.get("hangoutLink", ""),
                         })

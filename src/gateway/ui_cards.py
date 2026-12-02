@@ -39,6 +39,10 @@ class SlackCardBuilder:
         shortcuts = [
             ("leader's voice", "Leader's Voice"),
             ("leaders voice", "Leader's Voice"),
+            ("business analytics iii", "Bus Analytics III"),
+            ("business analytics", "Bus Analytics"),
+            ("generative ai for business", "GenAI for Business"),
+            ("robotics studio", "Robotics Studio"),
             ("financial planning", "FP&A"),
             ("financial accounting", "Fin Accounting"),
             ("corporate finance", "Corp Finance"),
@@ -74,13 +78,103 @@ class SlackCardBuilder:
 
     @staticmethod
     def _clean_cell(val: Any, max_len: int = 80) -> str:
-        """Sanitizes a table cell for Slack raw_text (never empty, single line)."""
-        s = " ".join(str(val or "").split()).strip()
+        """Sanitizes a table cell for Slack raw_text (never empty, single line, no decorative emojis)."""
+        from src.utils.slack_formatter import SlackFormatter
+        s = SlackFormatter.strip_decorative_emojis(str(val or ""))
+        s = " ".join(s.split()).strip()
         if not s:
             return "—"
         if len(s) > max_len:
             return s[: max_len - 1].rstrip() + "…"
         return s
+
+    @classmethod
+    def clean_event_title(cls, raw_title: Optional[str]) -> tuple:
+        """Cleans noisy Calendar/CourseWorks titles into (clean_title, short_context, is_deadline)."""
+        from src.utils.slack_formatter import SlackFormatter
+        s = SlackFormatter.strip_decorative_emojis(str(raw_title or "Untitled")).strip()
+        context = ""
+        is_deadline = False
+
+        # Extract leading [Course Name (...)] bracket
+        m = re.match(r"^\[([^\]]+)\]\s*(.*)$", s)
+        if m:
+            context = cls.shorten_course_name(m.group(1), max_len=20)
+            s = m.group(2).strip()
+
+        # Detect deadline / quiz / survey reminders vs real classes/meetings
+        low = s.lower()
+        if low.startswith(("due:", "quiz:", "reading:", "assignment:", "homework:")):
+            is_deadline = True
+            s = re.sub(r"^(?:due|reading):\s*", "", s, flags=re.IGNORECASE).strip()
+
+        # Strip trailing CourseWorks course codes like (DROMB8117_001_2026_3 - Business Analytics (Half-Term))
+        s = re.sub(r"\s*\([A-Z]{3,}[A-Z0-9_]*\d{3,}.*$", "", s).strip()
+        s = re.sub(r"\s+", " ", s).strip(" -–—:")
+        return (s or "Event", context or "Personal", is_deadline)
+
+    @staticmethod
+    def format_event_time(ev: Dict[str, Any]) -> tuple:
+        """Returns (sort_timestamp_float, clean_12h_range_str) in America/New_York local time."""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("America/New_York")
+        start_raw = str(ev.get("start") or "")
+        end_raw = str(ev.get("end") or "")
+
+        def _parse_dt(val: str):
+            if not val:
+                return None
+            try:
+                dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=tz)
+                return dt.astimezone(tz)
+            except Exception:
+                return None
+
+        st = _parse_dt(start_raw)
+        et = _parse_dt(end_raw)
+
+        if st and et:
+            st_ampm = st.strftime("%p")
+            et_ampm = et.strftime("%p")
+            st_hm = st.strftime("%I:%M").lstrip("0")
+            et_hm = et.strftime("%I:%M").lstrip("0")
+            if st_ampm == et_ampm:
+                label = f"{st_hm} – {et_hm} {et_ampm}"
+            else:
+                label = f"{st_hm} {st_ampm} – {et_hm} {et_ampm}"
+            return (st.timestamp(), label)
+        if st:
+            return (st.timestamp(), st.strftime("%I:%M %p").lstrip("0"))
+
+        # Fallback: parse time_human if present
+        th = str(ev.get("time_human") or ev.get("time") or "All Day")
+        return (float("inf"), th)
+
+    @staticmethod
+    def clean_location(ev: Dict[str, Any]) -> tuple:
+        """Returns (short_location_label, video_url_or_empty). Never outputs '(No location)'."""
+        raw_loc = str(ev.get("location") or "").strip()
+        meet_link = str(ev.get("meet_link") or "").strip()
+
+        # Find any embedded Zoom/Meet/Teams URL in location
+        url_match = re.search(r"https?://[^\s)>]+", raw_loc)
+        video_url = meet_link or (url_match.group(0) if url_match else "")
+
+        low_url = video_url.lower()
+        if "zoom.us" in low_url:
+            return ("Zoom", video_url)
+        if "meet.google.com" in low_url:
+            return ("Google Meet", video_url)
+        if "teams.microsoft.com" in low_url:
+            return ("Teams", video_url)
+
+        if not raw_loc or raw_loc.lower() in {"no location", "none", "n/a", "tbd"}:
+            return ("—", video_url)
+        if url_match:
+            return ("Online", video_url)
+        return (raw_loc[:28], video_url)
 
     @classmethod
     def build_native_table(
@@ -110,9 +204,9 @@ class SlackCardBuilder:
         }
 
     @staticmethod
-    def accent_card(color: str, blocks: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def accent_card(color: str, blocks: List[Dict[str, Any]], fallback: str = "Argus") -> Dict[str, Any]:
         """Wraps a list of Block Kit blocks inside a colored left-border Slack attachment."""
-        return {"color": color, "blocks": blocks}
+        return {"color": color, "fallback": fallback, "blocks": blocks}
 
     @staticmethod
     def post_payload(
@@ -122,13 +216,15 @@ class SlackCardBuilder:
         thread_ts: Optional[str] = None,
     ) -> Any:
         """Posts a structured payload (`text`, optional `blocks`, optional `attachments`) to Slack."""
+        has_blocks = bool(payload.get("blocks"))
+        has_attachments = bool(payload.get("attachments"))
         kwargs: Dict[str, Any] = {
             "channel": channel,
-            "text": payload.get("text", "Argus Update"),
+            "text": "" if (has_attachments and not has_blocks) else payload.get("text", "Argus Update"),
         }
-        if payload.get("blocks"):
+        if has_blocks:
             kwargs["blocks"] = payload["blocks"]
-        if payload.get("attachments"):
+        if has_attachments:
             kwargs["attachments"] = payload["attachments"]
         if thread_ts:
             kwargs["thread_ts"] = thread_ts
@@ -329,6 +425,165 @@ class SlackCardBuilder:
     # ------------------------------------------------------------------
 
     @classmethod
+    def _build_schedule_attachments(
+        cls,
+        agenda_items: List[Dict[str, Any]],
+        conflicts_data: Optional[Dict[str, Any]] = None,
+        date_label: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Builds chronologically sorted Indigo (Meetings/Classes), Amber (Deadlines), and Crimson (Conflicts) table cards."""
+        current_date_str = date_label or datetime.now().strftime("%A, %b %d")
+        enriched = []
+        for ev in agenda_items:
+            sort_ts, time_lbl = cls.format_event_time(ev)
+            title, ctx_short, is_dl = cls.clean_event_title(ev.get("title") or ev.get("summary") or "Event")
+            loc_lbl, video_url = cls.clean_location(ev)
+            enriched.append({
+                "sort_ts": sort_ts,
+                "time_lbl": time_lbl,
+                "title": title,
+                "context": ctx_short,
+                "is_deadline": is_dl,
+                "loc_lbl": loc_lbl,
+                "video_url": video_url,
+            })
+
+        # Sort chronologically by local timestamp!
+        enriched.sort(key=lambda x: (x["sort_ts"], x["title"]))
+
+        meetings = [e for e in enriched if not e["is_deadline"]]
+        reminders = [e for e in enriched if e["is_deadline"]]
+        attachments: List[Dict[str, Any]] = []
+
+        # 1. Meetings & Classes Table (Indigo)
+        meeting_blocks: List[Dict[str, Any]] = [
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": f"*Schedule*  ·  {current_date_str}  ·  {len(meetings)} session{'s' if len(meetings) != 1 else ''}"}],
+            }
+        ]
+        if meetings:
+            rows = []
+            join_buttons = []
+            for m in meetings[:12]:
+                right_col = m["loc_lbl"] if m["loc_lbl"] != "—" else m["context"]
+                rows.append([m["time_lbl"], m["title"], right_col])
+                if m["video_url"] and len(join_buttons) < 3:
+                    btn_label = f"Join {m['title'][:18]} ↗"
+                    join_buttons.append({
+                        "type": "button",
+                        "text": {"type": "plain_text", "text": btn_label, "emoji": False},
+                        "url": m["video_url"],
+                    })
+            meeting_blocks.append(cls.build_native_table(
+                ["Time", "Event", "Location / Course"],
+                rows,
+                alignments=["left", "left", "right"],
+                wrap_cols=[False, True, False],
+            ))
+            if join_buttons:
+                meeting_blocks.append({"type": "actions", "elements": join_buttons})
+        else:
+            meeting_blocks.append({
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": "No meetings or classes scheduled."},
+            })
+        attachments.append(cls.accent_card(cls.COLOR_PRIMARY, meeting_blocks))
+
+        # 2. Due Reminders & Quizzes on Calendar Today (Amber)
+        if reminders:
+            rem_rows = []
+            seen_rem = set()
+            for r in reminders[:10]:
+                # Deduplicate identical Survey/Quiz reminders
+                dedup_k = (r["title"].lower().replace("quiz: ", ""), r["context"].lower())
+                if dedup_k in seen_rem:
+                    continue
+                seen_rem.add(dedup_k)
+                # Preserve AM/PM on start time (e.g. '5:00 – 6:00 PM' -> '5:00 PM')
+                if "–" in r["time_lbl"]:
+                    st_part, en_part = [p.strip() for p in r["time_lbl"].split("–", 1)]
+                    if not any(ap in st_part for ap in ("AM", "PM")):
+                        ap_m = re.search(r"\b(AM|PM)\b", en_part)
+                        due_t = f"{st_part} {ap_m.group(1)}" if ap_m else st_part
+                    else:
+                        due_t = st_part
+                else:
+                    due_t = r["time_lbl"]
+                rem_rows.append([r["title"], r["context"], due_t])
+            if rem_rows:
+                attachments.append(cls.accent_card(cls.COLOR_UPCOMING, [
+                    {
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": f"*Due Today (Calendar)*  ·  {len(rem_rows)} item{'s' if len(rem_rows) != 1 else ''}"}],
+                    },
+                    cls.build_native_table(
+                        ["Deliverable", "Course", "Time"],
+                        rem_rows,
+                        alignments=["left", "left", "right"],
+                        wrap_cols=[True, False, False],
+                    ),
+                ]))
+
+        # 3. Conflicts / Tight Buffers (Crimson — only real meeting/class overlaps, ignore deadline reminders)
+        if conflicts_data:
+            conf_rows = []
+            seen_conf = set()
+            for c in conflicts_data.get("conflicts", []):
+                ta, ca, dla = cls.clean_event_title(c.get("event_a", ""))
+                tb, cb, dlb = cls.clean_event_title(c.get("event_b", ""))
+                if dla or dlb:
+                    continue
+                pair_k = tuple(sorted([ta.lower(), tb.lower()]))
+                if pair_k in seen_conf:
+                    continue
+                seen_conf.add(pair_k)
+                conf_rows.append(["Overlap", f"{ta}  /  {tb}", f"{c.get('overlap_minutes', 0):.0f}m"])
+            for t in conflicts_data.get("tight_turnarounds", []):
+                ta, _, dla = cls.clean_event_title(t.get("from_event", ""))
+                tb, _, dlb = cls.clean_event_title(t.get("to_event", ""))
+                if dla or dlb:
+                    continue
+                conf_rows.append(["Tight Buffer", f"{ta} → {tb}", f"{t.get('buffer_minutes', 0):.0f}m"])
+            if conf_rows:
+                attachments.append(cls.accent_card(cls.COLOR_URGENT, [
+                    {
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": f"*Schedule Alerts*  ·  {len(conf_rows)} conflict{'s' if len(conf_rows) != 1 else ''}"}],
+                    },
+                    cls.build_native_table(
+                        ["Type", "Events", "Window"],
+                        conf_rows[:6],
+                        alignments=["left", "left", "right"],
+                        wrap_cols=[False, True, False],
+                    ),
+                ]))
+
+        return attachments
+
+    @classmethod
+    def build_agenda_payload(
+        cls,
+        agenda_items: List[Dict[str, Any]],
+        conflicts_data: Optional[Dict[str, Any]] = None,
+        title: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Dedicated minimalist native-table widget for `@Argus what's on my agenda today?`."""
+        current_date_str = datetime.now().strftime("%A, %b %d")
+        hdr = title or f"Agenda — {current_date_str}"
+        attachments = cls._build_schedule_attachments(agenda_items, conflicts_data=conflicts_data, date_label=current_date_str)
+        return {
+            "text": f"{hdr} ({len(agenda_items)} events)",
+            "blocks": [
+                {
+                    "type": "header",
+                    "text": {"type": "plain_text", "text": hdr, "emoji": False},
+                }
+            ],
+            "attachments": attachments,
+        }
+
+    @classmethod
     def build_calendar_morning_payload(
         cls,
         agenda_items: List[Dict[str, Any]],
@@ -344,7 +599,7 @@ class SlackCardBuilder:
                 "text": {"type": "plain_text", "text": f"Daily Brief — {current_date_str}", "emoji": False},
             }
         ]
-        meta_parts = [f"{len(agenda_items)} events"]
+        meta_parts = [f"{len(agenda_items)} calendar items"]
         if inbox_triage:
             meta_parts.append(f"{len(inbox_triage.get('priority', []))} priority emails")
             meta_parts.append(f"{inbox_triage.get('muted_count', 0)} muted")
@@ -355,56 +610,11 @@ class SlackCardBuilder:
             "elements": [{"type": "mrkdwn", "text": "  ·  ".join(meta_parts)}],
         })
 
-        attachments: List[Dict[str, Any]] = []
-
-        # 1. Schedule Table Card (Indigo)
-        sched_blocks: List[Dict[str, Any]] = [
-            {
-                "type": "context",
-                "elements": [{"type": "mrkdwn", "text": f"*Schedule*  ·  {current_date_str}"}],
-            }
-        ]
-        if agenda_items:
-            sched_rows = []
-            for a in agenda_items[:12]:
-                time_lbl = a.get("time_human") or a.get("time")
-                if not time_lbl:
-                    start_raw = a.get("start", "")
-                    end_raw = a.get("end", "")
-                    try:
-                        st = datetime.fromisoformat(start_raw)
-                        et = datetime.fromisoformat(end_raw)
-                        time_lbl = f"{st.strftime('%I:%M %p').lstrip('0')} – {et.strftime('%I:%M %p').lstrip('0')}"
-                    except Exception:
-                        time_lbl = f"{start_raw[11:16]} – {end_raw[11:16]}" if len(start_raw) >= 16 and len(end_raw) >= 16 else "All Day"
-                raw_loc = a.get("location")
-                loc = raw_loc if (raw_loc and raw_loc != "No location") else ("Google Meet" if a.get("meet_link") else "—")
-                sched_rows.append([time_lbl, a.get("title", "Event"), loc])
-            sched_blocks.append(cls.build_native_table(
-                ["Time", "Event", "Location"],
-                sched_rows,
-                alignments=["left", "left", "right"],
-                wrap_cols=[False, True, False],
-            ))
-        else:
-            sched_blocks.append({
-                "type": "section",
-                "text": {"type": "mrkdwn", "text": "Clear calendar today."},
-            })
-
-        if conflicts_data:
-            warnings = []
-            for c in conflicts_data.get("conflicts", []):
-                warnings.append(f"Overlap: *{c['event_a']}* & *{c['event_b']}* ({c['overlap_minutes']:.0f}m)")
-            for t in conflicts_data.get("tight_turnarounds", []):
-                warnings.append(f"Tight buffer: {t['from_event']} → {t['to_event']} ({t['buffer_minutes']:.0f}m)")
-            if warnings:
-                sched_blocks.append({
-                    "type": "context",
-                    "elements": [{"type": "mrkdwn", "text": "  |  ".join(warnings)}],
-                })
-
-        attachments.append(cls.accent_card(cls.COLOR_PRIMARY, sched_blocks))
+        attachments: List[Dict[str, Any]] = cls._build_schedule_attachments(
+            agenda_items,
+            conflicts_data=conflicts_data,
+            date_label=current_date_str,
+        )
 
         # 2. Priority Inbox Triage Card (Crimson)
         if inbox_triage:
@@ -1254,3 +1464,165 @@ class SlackCardBuilder:
                 ],
             },
         ]
+
+    # ------------------------------------------------------------------
+    # Materials Inventory & Universal Minimalist Agent Response Wrapper
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def build_materials_inventory_payload(cls, display_materials: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+        """Renders indexed CourseWorks Qdrant materials as a clean native Slack table."""
+        rows = []
+        total_files = 0
+        for course, subfolders in sorted(display_materials.items()):
+            short_c = cls.shorten_course_name(course, 24)
+            for folder, files in sorted(subfolders.items()):
+                f_list = sorted(list(files))
+                total_files += len(f_list)
+                sample = ", ".join(f_list[:3]) + (f" (+{len(f_list) - 3})" if len(f_list) > 3 else "")
+                rows.append([short_c, folder, f"{len(f_list)} · {sample}"])
+
+        if not rows:
+            return {
+                "text": "No indexed CourseWorks materials found.",
+                "attachments": [
+                    cls.accent_card(cls.COLOR_MUTED, [
+                        {"type": "section", "text": {"type": "mrkdwn", "text": "No indexed materials found in Qdrant."}}
+                    ])
+                ],
+            }
+
+        return {
+            "text": f"Indexed CourseWorks Materials ({total_files} files)",
+            "attachments": [
+                cls.accent_card(cls.COLOR_PRIMARY, [
+                    {
+                        "type": "context",
+                        "elements": [{"type": "mrkdwn", "text": f"*Indexed Course Materials*  ·  {total_files} files across {len(display_materials)} course(s)"}],
+                    },
+                    cls.build_native_table(
+                        ["Course", "Folder", "Files"],
+                        rows[:20],
+                        alignments=["left", "left", "left"],
+                        wrap_cols=[False, False, True],
+                    ),
+                ])
+            ],
+        }
+
+    @classmethod
+    def build_universal_response_payload(
+        cls,
+        agent_name: str,
+        raw_text: str,
+        trace_id: Optional[str] = None,
+        extra_blocks: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Wraps ANY conversational / LLM agent response into a sleek, minimalist accent card.
+
+        - Strips decorative emojis and collapses noisy markdown.
+        - Converts Markdown pipe tables inside the text into real native Slack `table` widgets.
+        - Splits long responses cleanly across Slack section blocks (<= 2900 chars each).
+        - Attaches subtle domain label + optional Helpful / Needs Work telemetry actions.
+        """
+        from src.utils.slack_formatter import SlackFormatter
+
+        agent_styles = {
+            "AcademicAgent": ("Academic Co-Pilot", cls.COLOR_PRIMARY),
+            "CommsCalendarAgent": ("Calendar & Inbox", cls.COLOR_INFO),
+            "CareerOutreachAgent": ("Career & Recruiting", cls.COLOR_ACCENT),
+            "AIRadarAgent": ("AI Radar", cls.COLOR_ACCENT),
+            "ProjectMentorAgent": ("Systems Mentor", cls.COLOR_SUCCESS),
+            "LinkedInContentAgent": ("LinkedIn Content", cls.COLOR_INFO),
+            "ArgusWatchdog": ("System Health", cls.COLOR_SUCCESS),
+        }
+        label, color = agent_styles.get(agent_name, (agent_name or "Argus", cls.COLOR_MUTED))
+
+        # Keep markdown tables intact on first pass so we can promote them to native Slack `table` blocks
+        cleaned = SlackFormatter.format_for_slack(raw_text or "", keep_markdown_tables=True)
+        lines = cleaned.split("\n")
+
+        blocks: List[Dict[str, Any]] = [
+            {
+                "type": "context",
+                "elements": [{"type": "mrkdwn", "text": f"*{label}*"}],
+            }
+        ]
+
+        # Walk lines, extracting Markdown pipe tables into native Slack table blocks (at most 1 table per attachment)
+        prose_buf: List[str] = []
+        has_native_table = False
+
+        def _flush_prose():
+            if not prose_buf:
+                return
+            chunk_text = "\n".join(prose_buf).strip()
+            prose_buf.clear()
+            if not chunk_text:
+                return
+            if len(chunk_text) <= 2900:
+                blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": chunk_text}})
+            else:
+                cur = ""
+                for para in chunk_text.split("\n\n"):
+                    cand = f"{cur}\n\n{para}" if cur else para
+                    if len(cand) <= 2850:
+                        cur = cand
+                    else:
+                        if cur:
+                            blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
+                        cur = para[:2850]
+                if cur:
+                    blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
+
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if (
+                "|" in line
+                and i + 1 < len(lines)
+                and re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i + 1])
+                and "-" in lines[i + 1]
+            ):
+                table_lines = [line]
+                i += 2
+                while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                    if re.match(r"^\s*\|?[\s:\-|]+\|[\s:\-|]*$", lines[i]) and "-" in lines[i]:
+                        i += 1
+                        continue
+                    table_lines.append(lines[i])
+                    i += 1
+
+                parsed_rows = []
+                for tl in table_lines:
+                    raw_cells = [c.strip() for c in tl.strip().strip("|").split("|")]
+                    parsed_rows.append([re.sub(r"[*_`]+", "", c).strip() or "—" for c in raw_cells])
+
+                if len(parsed_rows) >= 2 and not has_native_table and len(parsed_rows[0]) <= 6:
+                    _flush_prose()
+                    headers = parsed_rows[0]
+                    body_rows = parsed_rows[1:]
+                    blocks.append(cls.build_native_table(headers, body_rows))
+                    has_native_table = True
+                else:
+                    # Secondary table -> clean aligned monospace fallback
+                    prose_buf.append(SlackFormatter._convert_markdown_tables("\n".join([table_lines[0], "|---|"] + table_lines[1:])))
+                continue
+
+            prose_buf.append(line)
+            i += 1
+
+        _flush_prose()
+
+        if extra_blocks:
+            blocks.extend(extra_blocks)
+
+        if trace_id:
+            blocks.append(cls.build_feedback_actions_block(trace_id))
+
+        # Fallback plain-text preview for Slack notifications
+        plain_fallback = SlackFormatter.format_for_slack(raw_text or "Done.")
+        return {
+            "text": plain_fallback,
+            "attachments": [cls.accent_card(color, blocks)],
+        }
