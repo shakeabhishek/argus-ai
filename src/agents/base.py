@@ -273,17 +273,16 @@ class BaseAgent(ABC):
             f'{{"tool": "<exact_tool_name>", "args": {{}}, "reasoning": "<short 1-sentence reason>"}}'
         )
 
-        # Prefer low-latency Flash-Lite models for routing so tool selection takes ~0.5-1.5s
+        # Try 1 fast low-latency model at a time (avoids burning 2x RPM on aliased models)
         now_ts = time.time()
         candidate_models = [
             m for m in [
                 "gemini-flash-lite-latest",
-                "gemini-3.5-flash-lite",
                 config.GEMINI_MODEL or "gemini-3.8-flash",
                 "gemini-3.6-flash",
             ]
             if self._model_cooldowns.get(m, 0) <= now_ts
-        ] or ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+        ] or ["gemini-flash-lite-latest"]
 
         def _parse_json(raw: str) -> Optional[Dict[str, Any]]:
             txt = (raw or "").strip()
@@ -298,42 +297,26 @@ class BaseAgent(ABC):
                 return obj
             return None
 
-        def _call_one(model_name: str) -> Dict[str, Any]:
-            from google.genai import types
-            resp = self._client.models.generate_content(
-                model=model_name,
-                contents=[planner_prompt],
-                config=types.GenerateContentConfig(
-                    temperature=0.0,
-                    response_mime_type="application/json",
-                ),
-            )
-            parsed = _parse_json(resp.text if resp else "")
-            if parsed:
-                return parsed
-            raise ValueError(f"Unparseable planner JSON from {model_name}")
-
-        # Race top 2 fast models in parallel for sub-second routing
-        race_models = candidate_models[:2]
-        executor = ThreadPoolExecutor(max_workers=len(race_models))
-        fut_map = {executor.submit(_call_one, m): m for m in race_models}
-        try:
-            for fut in as_completed(fut_map, timeout=10):
-                mname = fut_map[fut]
-                try:
-                    result = fut.result()
-                    logger.info(f"[{self.name}] LLM Router ({mname}) -> tool={result.get('tool')} args={result.get('args')}")
-                    executor.shutdown(wait=False, cancel_futures=True)
-                    return result
-                except Exception as e:
-                    err_s = str(e)
-                    if any(code in err_s for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
-                        self._model_cooldowns[mname] = time.time() + 90.0
-                    logger.debug(f"[{self.name}] Planner model '{mname}' failed: {e}")
-        except Exception as te:
-            logger.debug(f"[{self.name}] Planner race timed out: {te}")
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+        for mname in candidate_models:
+            try:
+                from google.genai import types
+                resp = self._client.models.generate_content(
+                    model=mname,
+                    contents=[planner_prompt],
+                    config=types.GenerateContentConfig(
+                        temperature=0.0,
+                        response_mime_type="application/json",
+                    ),
+                )
+                parsed = _parse_json(resp.text if resp else "")
+                if parsed:
+                    logger.info(f"[{self.name}] LLM Router ({mname}) -> tool={parsed.get('tool')} args={parsed.get('args')}")
+                    return parsed
+            except Exception as e:
+                err_s = str(e)
+                if any(code in err_s for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
+                    self._model_cooldowns[mname] = time.time() + 60.0
+                logger.debug(f"[{self.name}] Planner model '{mname}' failed: {e}")
 
         return None
 
