@@ -201,17 +201,32 @@ class SlackCardBuilder:
         return client.chat_postMessage(**kwargs)
 
     @classmethod
-    def clean_event_title(cls, raw_title: Optional[str]) -> tuple:
+    def clean_event_title(cls, raw_title: Optional[str], calendar_name: str = "") -> tuple:
         """Cleans noisy Calendar/CourseWorks titles into (clean_title, short_context, is_deadline)."""
         from src.utils.slack_formatter import SlackFormatter
         s = SlackFormatter.strip_decorative_emojis(str(raw_title or "Untitled")).strip()
         context = ""
         is_deadline = False
 
+        # Extract leading [Course Name (...)] bracket
         m = re.match(r"^\[([^\]]+)\]\s*(.*)$", s)
         if m:
             context = cls.shorten_course_name(m.group(1), max_len=20)
             s = m.group(2).strip()
+
+        # Clean Columbia course-registration calendar format: "MECE4611E · Section 001 · ROBOTICS STUDIO"
+        m_reg = re.match(r"^[A-Z]{4}\d{4}[A-Z]?(?:\s*\(Waitlisted\))?\s*[·\-]\s*Section\s*\d+\s*[·\-]\s*(.+)$", s, flags=re.IGNORECASE)
+        if m_reg:
+            raw_cname = m_reg.group(1).strip()
+            s = raw_cname.title() if raw_cname.isupper() else raw_cname
+            context = "Class"
+
+        # Strip trailing "| Partiful" or "| Luma" (preserved as context)
+        m_feed = re.search(r"\s*\|\s*(Partiful|Luma)\s*$", s, flags=re.IGNORECASE)
+        if m_feed:
+            if not context:
+                context = m_feed.group(1).title()
+            s = s[: m_feed.start()].strip()
 
         low = s.lower()
         if low.startswith(("due:", "quiz:", "reading:", "assignment:", "homework:")):
@@ -220,7 +235,13 @@ class SlackCardBuilder:
 
         s = re.sub(r"\s*\([A-Z]{3,}[A-Z0-9_]*\d{3,}.*$", "", s).strip()
         s = re.sub(r"\s+", " ", s).strip(" -–—:")
-        return (s or "Event", context or "Personal", is_deadline)
+        if not context:
+            cal_clean = (calendar_name or "").strip()
+            if cal_clean and cal_clean.lower() not in {"argus", "primary"}:
+                context = "Class" if "class" in cal_clean.lower() else cal_clean[:20]
+            else:
+                context = "Personal"
+        return (s or "Event", context, is_deadline)
 
     @staticmethod
     def _parse_local_dt(val: str) -> Optional[datetime]:
@@ -228,6 +249,9 @@ class SlackCardBuilder:
             return None
         tz = ZoneInfo("America/New_York")
         try:
+            if "T" not in val and len(val) == 10:
+                d = datetime.strptime(val, "%Y-%m-%d")
+                return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz)
             dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
             return dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
         except Exception:
@@ -236,8 +260,15 @@ class SlackCardBuilder:
     @classmethod
     def format_event_time(cls, ev: Dict[str, Any]) -> tuple:
         """Returns (sort_timestamp_float, clean_12h_range_str) in America/New_York local time."""
-        st = cls._parse_local_dt(str(ev.get("start") or ""))
-        et = cls._parse_local_dt(str(ev.get("end") or ""))
+        start_raw = str(ev.get("start") or "")
+        end_raw = str(ev.get("end") or "")
+        st = cls._parse_local_dt(start_raw)
+        et = cls._parse_local_dt(end_raw)
+
+        # Handle all-day events (YYYY-MM-DD with no T)
+        if start_raw and "T" not in start_raw and st:
+            return (st.timestamp(), "All Day")
+
         if st and et:
             st_ampm = st.strftime("%p")
             et_ampm = et.strftime("%p")
@@ -297,7 +328,10 @@ class SlackCardBuilder:
             sort_ts, time_lbl = cls.format_event_time(ev)
             st = cls._parse_local_dt(str(ev.get("start") or ""))
             et = cls._parse_local_dt(str(ev.get("end") or ""))
-            title, ctx_short, is_dl = cls.clean_event_title(ev.get("title") or ev.get("summary") or "Event")
+            title, ctx_short, is_dl = cls.clean_event_title(
+                ev.get("title") or ev.get("summary") or "Event",
+                calendar_name=ev.get("calendar_name", ""),
+            )
             loc_lbl, video_url = cls.clean_location(ev)
 
             if is_dl:

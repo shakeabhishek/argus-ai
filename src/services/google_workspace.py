@@ -526,8 +526,110 @@ class GoogleWorkspaceClient:
             "existing": already_present,
         }
 
+    def _get_user_agenda_calendars(self) -> List[Dict[str, str]]:
+        """Returns all calendars belonging to the user (all owned calendars + selected personal event feeds
+        like Partiful, Luma, and Cohort calendars), excluding public holiday feeds and other people's shared calendars."""
+        calendars = self.list_user_calendars()
+        selected: List[Dict[str, str]] = []
+        seen_ids = set()
+
+        for c in calendars:
+            cid = str(c.get("id") or "")
+            if not cid or cid in seen_ids:
+                continue
+            summary = str(c.get("summary") or cid)
+            s_low = summary.lower()
+            role = str(c.get("accessRole") or "").lower()
+            is_primary = bool(c.get("primary"))
+            is_selected = bool(c.get("selected", True))
+
+            # Skip holiday feeds and birthdays auto-feeds
+            if "holiday" in s_low or "#holiday@" in cid.lower():
+                continue
+
+            # Always include owned/primary calendars (Personal primary, Argus, Fall 2026 Classes, etc.)
+            if is_primary or role == "owner":
+                label = "Personal" if is_primary else summary
+                selected.append({"id": cid, "name": label, "is_primary": is_primary})
+                seen_ids.add(cid)
+                continue
+
+            # Include selected personal event/social/cohort feeds (Partiful, Luma, Columbia Shared, etc.),
+            # while skipping other people's personal Gmail calendars (e.g. another person's @gmail.com)
+            if is_selected:
+                is_other_person_gmail = bool(re.match(r"^[^@]+@gmail\.com$", cid.lower()))
+                if not is_other_person_gmail:
+                    selected.append({"id": cid, "name": summary, "is_primary": False})
+                    seen_ids.add(cid)
+
+        if not selected:
+            selected.append({"id": "primary", "name": "Personal", "is_primary": True})
+        return selected
+
+    @staticmethod
+    def _deduplicate_calendar_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Deduplicates overlapping mirrors of the same event across calendars (e.g., Partiful vs Primary,
+        or Argus detailed lecture vs generic Fall 2026 Classes block), keeping the richest entry."""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
+
+        def _norm_start_minute(s: str) -> str:
+            if not s:
+                return ""
+            if "T" not in s:
+                return s[:10]
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                dt = dt.replace(tzinfo=tz) if dt.tzinfo is None else dt.astimezone(tz)
+                return dt.strftime("%Y-%m-%dT%H:%M")
+            except Exception:
+                return s[:16]
+
+        def _norm_tokens(title: str) -> set:
+            t = re.sub(r"\|\s*(?:partiful|luma)\s*$", "", title or "", flags=re.IGNORECASE)
+            t = re.sub(r"[^a-z0-9\s]", " ", t.lower())
+            stop = {"section", "001", "002", "003", "004", "005", "fa2026", "fall", "2026", "half", "term", "full", "lecture", "session", "due", "quiz", "and", "the", "for", "of"}
+            return {w for w in t.split() if len(w) >= 3 and w not in stop}
+
+        def _richness(ev: Dict[str, Any]) -> int:
+            score = 0
+            cal_n = (ev.get("calendar_name") or "").lower()
+            t = ev.get("title") or ""
+            if "argus" in cal_n and ("lecture" in t.lower() or "prototype" in t.lower()):
+                score += 20
+            if cal_n == "personal":
+                score += 15
+            if ev.get("location"):
+                score += 5
+            if ev.get("meet_link"):
+                score += 5
+            if "section 0" not in t.lower() and "waitlisted" not in t.lower():
+                score += 4
+            return score
+
+        deduped: List[Dict[str, Any]] = []
+        for ev in events:
+            st_key = _norm_start_minute(str(ev.get("start") or ""))
+            ev_toks = _norm_tokens(ev.get("title") or "")
+            merged = False
+            for idx, existing in enumerate(deduped):
+                if _norm_start_minute(str(existing.get("start") or "")) != st_key:
+                    continue
+                ex_toks = _norm_tokens(existing.get("title") or "")
+                overlap = ev_toks & ex_toks
+                if overlap and (len(overlap) >= 2 or len(overlap) / max(1, min(len(ev_toks), len(ex_toks))) >= 0.5):
+                    # Keep the richer event
+                    if _richness(ev) > _richness(existing):
+                        deduped[idx] = ev
+                    merged = True
+                    break
+            if not merged:
+                deduped.append(ev)
+        return deduped
+
     def get_calendar_events_for_date(self, target_date: Any = None, days: int = 1) -> List[Dict[str, Any]]:
-        """Retrieves calendar events for a specific local date (or multi-day range) in America/New_York."""
+        """Retrieves deduplicated calendar events across all of the user's calendars (Personal, Argus,
+        Classes, Partiful, Luma, Cohort, and secondary Academic account if connected) in local timezone."""
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
         now = datetime.now(tz)
@@ -557,30 +659,58 @@ class GoogleWorkspaceClient:
                 "singleEvents": "true",
                 "orderBy": "startTime",
             }
-            cals_to_check = ["primary"]
-            argus_cal = self.get_calendar_by_name("Argus")
-            if argus_cal and "id" in argus_cal and argus_cal["id"] != "primary":
-                cals_to_check.append(argus_cal["id"])
+            cals_to_check = self._get_user_agenda_calendars()
 
             events = []
-            for cid in cals_to_check:
+            for cal in cals_to_check:
+                cid = cal["id"]
+                cname = cal["name"]
                 url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(cid)}/events?{urllib.parse.urlencode(params)}"
                 res = self._authorized_request(url)
                 if res and "items" in res:
                     for item in res["items"]:
+                        if item.get("status") == "cancelled":
+                            continue
                         start = item.get("start", {}).get("dateTime") or item.get("start", {}).get("date")
                         end = item.get("end", {}).get("dateTime") or item.get("end", {}).get("date")
                         events.append({
                             "id": item.get("id"),
                             "calendar_id": cid,
+                            "calendar_name": cname,
                             "title": item.get("summary", "Untitled Event"),
                             "start": start,
                             "end": end,
                             "location": item.get("location") or item.get("hangoutLink") or "",
                             "description": item.get("description", ""),
                             "meet_link": item.get("hangoutLink", ""),
+                            "organizer": item.get("organizer", {}).get("displayName") or item.get("organizer", {}).get("email", ""),
                         })
+
+            # Also merge secondary Academic/LionMail calendar if authenticated
+            if self.academic_access_token or self.academic_refresh_token:
+                url = f"{self.CALENDAR_API_BASE}/calendars/primary/events?{urllib.parse.urlencode(params)}"
+                res_a = self._authorized_request(url, use_academic=True)
+                if res_a and "items" in res_a:
+                    for item in res_a["items"]:
+                        if item.get("status") == "cancelled":
+                            continue
+                        start = item.get("start", {}).get("dateTime") or item.get("start", {}).get("date")
+                        end = item.get("end", {}).get("dateTime") or item.get("end", {}).get("date")
+                        events.append({
+                            "id": item.get("id"),
+                            "calendar_id": "academic_primary",
+                            "calendar_name": "Columbia",
+                            "title": item.get("summary", "Untitled Event"),
+                            "start": start,
+                            "end": end,
+                            "location": item.get("location") or item.get("hangoutLink") or "",
+                            "description": item.get("description", ""),
+                            "meet_link": item.get("hangoutLink", ""),
+                            "organizer": item.get("organizer", {}).get("displayName") or item.get("organizer", {}).get("email", ""),
+                        })
+
             if events:
+                events = self._deduplicate_calendar_events(events)
                 events.sort(key=lambda x: str(x.get("start") or ""))
                 return events
             return []
@@ -589,49 +719,13 @@ class GoogleWorkspaceClient:
         return []
 
     def get_todays_calendar_events(self) -> List[Dict[str, Any]]:
-        """Retrieves today's calendar events in the user's local timezone (America/New_York)."""
-        return self.get_calendar_events_for_date(target_date=None)
+        """Retrieves today's calendar events across all user calendars in America/New_York."""
+        return self.get_calendar_events_for_date(target_date=None, days=1)
 
     def get_upcoming_calendar_events(self, days_ahead: int = 7) -> List[Dict[str, Any]]:
-        """Retrieves upcoming calendar events across primary and Argus calendars up to days_ahead."""
-        now = datetime.now(timezone.utc)
-        start_min = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        end_max = (now + timedelta(days=days_ahead)).replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
-
+        """Retrieves upcoming calendar events across all user calendars up to days_ahead."""
         if self.is_authenticated:
-            params = {
-                "timeMin": start_min,
-                "timeMax": end_max,
-                "singleEvents": "true",
-                "orderBy": "startTime",
-            }
-            cals_to_check = ["primary"]
-            argus_cal = self.get_calendar_by_name("Argus")
-            if argus_cal and "id" in argus_cal and argus_cal["id"] != "primary":
-                cals_to_check.append(argus_cal["id"])
-
-            events = []
-            for cid in cals_to_check:
-                url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(cid)}/events?{urllib.parse.urlencode(params)}"
-                res = self._authorized_request(url)
-                if res and "items" in res:
-                    for item in res["items"]:
-                        start = item.get("start", {}).get("dateTime") or item.get("start", {}).get("date")
-                        end = item.get("end", {}).get("dateTime") or item.get("end", {}).get("date")
-                        events.append({
-                            "id": item.get("id"),
-                            "calendar_id": cid,
-                            "title": item.get("summary", "Untitled Event"),
-                            "start": start,
-                            "end": end,
-                            "location": item.get("location") or item.get("hangoutLink") or "No location",
-                            "description": item.get("description", ""),
-                            "meet_link": item.get("hangoutLink", ""),
-                            "organizer": item.get("organizer", {}).get("displayName") or item.get("organizer", {}).get("email", ""),
-                        })
-            if events:
-                events.sort(key=lambda x: str(x.get("start") or ""))
-                return events
+            return self.get_calendar_events_for_date(target_date=None, days=max(1, days_ahead + 1))
 
         logger.warning("Google Calendar API returned no upcoming events. Returning empty list.")
         return []
