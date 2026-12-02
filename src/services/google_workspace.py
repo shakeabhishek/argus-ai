@@ -526,8 +526,8 @@ class GoogleWorkspaceClient:
             "existing": already_present,
         }
 
-    def get_calendar_events_for_date(self, target_date: Any = None) -> List[Dict[str, Any]]:
-        """Retrieves calendar events for a specific local date (defaults to today in America/New_York)."""
+    def get_calendar_events_for_date(self, target_date: Any = None, days: int = 1) -> List[Dict[str, Any]]:
+        """Retrieves calendar events for a specific local date (or multi-day range) in America/New_York."""
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
         now = datetime.now(tz)
@@ -535,11 +535,18 @@ class GoogleWorkspaceClient:
             d = now.date()
         elif isinstance(target_date, datetime):
             d = target_date.astimezone(tz).date() if target_date.tzinfo else target_date.date()
+        elif isinstance(target_date, str):
+            try:
+                d = datetime.strptime(target_date[:10], "%Y-%m-%d").date()
+            except Exception:
+                d = now.date()
         else:
             d = target_date
 
+        span_days = max(1, min(int(days or 1), 14))
         start_dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz)
-        end_dt = datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=tz)
+        end_d = d + timedelta(days=span_days - 1)
+        end_dt = datetime(end_d.year, end_d.month, end_d.day, 23, 59, 59, tzinfo=tz)
         start_of_day = start_dt.isoformat()
         end_of_day = end_dt.isoformat()
 

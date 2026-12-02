@@ -106,23 +106,36 @@ Your objectives:
 
         return today
 
-    def get_agenda_response(self, target_date: Any = None, include_visual_png: bool = False) -> Dict[str, Any]:
-        """Returns an interactive Day Timeline (`plan` + `layout` KPI strip) for the target date and optional visual PNG."""
+    def get_agenda_response(
+        self,
+        target_date: Any = None,
+        days: int = 1,
+        include_visual_png: bool = False,
+    ) -> Dict[str, Any]:
+        """Returns an interactive Day/Multi-Day Timeline (`plan` + `layout` KPI strip) and optional visual PNG."""
         from src.gateway.ui_cards import SlackCardBuilder
         from datetime import datetime
         from zoneinfo import ZoneInfo
 
         tz = ZoneInfo("America/New_York")
-        d = target_date or datetime.now(tz).date()
+        if isinstance(target_date, str):
+            try:
+                d = datetime.strptime(target_date[:10], "%Y-%m-%d").date()
+            except Exception:
+                d = datetime.now(tz).date()
+        else:
+            d = target_date or datetime.now(tz).date()
+
+        span_days = max(1, min(int(days or 1), 14))
         events = (
-            self.workspace.get_calendar_events_for_date(d)
+            self.workspace.get_calendar_events_for_date(d, days=span_days)
             if hasattr(self.workspace, "get_calendar_events_for_date")
             else self.workspace.get_todays_calendar_events()
         )
-        analysis = self.workspace.analyze_calendar_schedule(events)
-        payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis, target_date=d)
+        analysis = self.workspace.analyze_calendar_schedule(events) if span_days == 1 else {"conflicts": [], "tight_turnarounds": []}
+        payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis, target_date=d, days=span_days)
         file_paths = []
-        if include_visual_png:
+        if include_visual_png and span_days == 1:
             try:
                 from src.gateway.visual_widgets import render_agenda_timeline_png
                 png_path = render_agenda_timeline_png(events, title=d.strftime("%A, %b %d"))
@@ -138,6 +151,7 @@ Your objectives:
             "file_paths": file_paths or None,
             "events": events,
             "target_date": str(d),
+            "days": span_days,
         }
 
     def format_inbox_briefing(self) -> str:
@@ -591,158 +605,153 @@ Your objectives:
             "trace_id": (context or {}).get("_last_trace_id"),
         }
 
-    def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        p_lower = user_prompt.lower()
+    TOOLS_CATALOG = """
+1. view_agenda
+   - When: User wants to see their calendar, schedule, agenda, events, or timeline for a specific day or range of days (e.g. today, tomorrow, Friday, Dec 5, this week, next 3 days).
+   - Args: {"date": "YYYY-MM-DD (exact start date resolved from Current Local Time)", "days": 1 (integer 1-14, e.g. 7 for a week), "visual_png": false (true if user explicitly asks for a visual/graphic/image timeline)}
+2. triage_inbox
+   - When: User wants to check unread emails, triage/sweep Gmail, or see priority inbox messages with drafted replies.
+   - Args: {}
+3. schedule_event
+   - When: User wants to CREATE / BOOK / ADD a new event, meeting, dinner, or study session on Google Calendar.
+   - Args: {}
+4. stage_outbound_email
+   - When: User wants to compose, write, draft, or send an email to someone (ALWAYS staged behind a human approval card — never sent automatically).
+   - Args: {"to_email": "recipient email if mentioned else ''", "subject": "concise subject if clear else ''"}
+5. propose_study_timeblocks
+   - When: User wants Argus to find open calendar gaps and propose 90-minute deep-work / study blocks.
+   - Args: {"days_ahead": 4}
+6. meeting_dossier
+   - When: User wants a pre-meeting / coffee-chat prep briefing pulling prior email context for an upcoming meeting.
+   - Args: {"event_query": "meeting or attendee name"}
+7. mark_emails_read
+   - When: User wants to mark newsletters/processed emails or a specific email ID as read.
+   - Args: {"email_id": "specific email id if given else null"}
+8. calendar_capabilities
+   - When: User is asking whether/how Argus can add or manage calendar entries.
+   - Args: {}
+9. answer_comms_question
+   - When: User is asking a specific analytical/conversational question about their calendar or emails (e.g. "am I free Thursday at 3pm?", "who sent me the exam email?", "why is coffee with Sarah on my calendar?", "when is my next meeting with Tim?").
+   - Args: {}
+"""
+
+    def _stage_outbound_email_for_approval(self, user_prompt: str, args: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         import re
-
-        # Case 00: Capability inquiry (e.g. "Can you add calendar entries if I asked you to?")
-        if self.is_calendar_capability_inquiry(user_prompt):
-            return self.get_calendar_capability_response()
-
-        # Case 00b: Smart Study / Focus Timeblocking
-        if any(w in p_lower for w in ["timeblock", "time block", "study block", "focus block", "block study", "plan study", "find study time"]):
-            return self.propose_study_timeblocks(context=context)
-
-        # Case 00c: Meeting / Coffee-Chat Prep Dossier
-        if any(w in p_lower for w in ["meeting dossier", "meeting prep", "prep me for my meeting", "coffee chat prep", "brief me before", "prep for my call"]):
-            events = self.workspace.get_todays_calendar_events()
-            target_ev = None
-            for ev in events:
-                t_low = (ev.get("title") or "").lower()
-                if any(tok in t_low for tok in p_lower.split() if len(tok) > 3 and tok not in {"prep", "meeting", "dossier", "call", "brief", "coffee", "chat"}):
-                    target_ev = ev
-                    break
-            if not target_ev:
-                target_ev = events[0] if events else {"title": user_prompt, "time_human": "Upcoming"}
-            return self.generate_meeting_dossier(target_ev, context=context)
-
-        # Case 00d: Outbound Email Compose / Send (STRICT HITL Approval Gate — never sends without button click!)
-        if re.search(r"\b(?:send\s+(?:an?\s+)?email|email\s+\S+@\S+|compose\s+email|write\s+(?:an?\s+)?email\s+to)\b", p_lower):
-            from src.gateway.ui_cards import SlackCardBuilder
-            self.report_status(context, "Drafting outbound email for approval...")
-            m_to = re.search(r"([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})", user_prompt)
-            to_email = m_to.group(1) if m_to else "recipient@example.com"
-            draft_prompt = (
-                f"Draft a clear, concise professional email based on this instruction from Abhishek:\n"
-                f"\"{user_prompt}\"\n\n"
-                f"Output EXACTLY two parts:\n"
-                f"SUBJECT: <concise subject line>\n"
-                f"BODY:\n<email body text starting with greeting, no markdown fences>"
-            )
-            raw_draft = self.generate_response(draft_prompt, context=context)
-            subj_m = re.search(r"SUBJECT:\s*(.+)", raw_draft)
-            subject = subj_m.group(1).strip() if subj_m else "Follow-up from Abhishek"
-            body_text = raw_draft.split("BODY:", 1)[-1].strip() if "BODY:" in raw_draft else raw_draft.strip()
-            # Always stage via HITL guard (approved_by_user=False)
-            staged = self.workspace.send_email(
-                to=to_email,
-                subject=subject,
-                body=body_text,
-                approved_by_user=False,
-            )
-            blocks = SlackCardBuilder.build_outbound_email_approval_card(
-                action_key=staged["action_key"],
-                to_email=to_email,
-                subject=subject,
-                draft_body=body_text,
-            )
-            return {
-                "agent": self.name,
-                "status": "pending_approval",
-                "text": f"🛡️ *Outbound Email Staged for Approval* — To: `{to_email}` | Subject: *{subject}*\n\nClick *Approve & Send Email* to dispatch.",
-                "blocks": blocks,
-            }
-
-        # Case 01: Natural language calendar scheduling (e.g. "Schedule coffee with Sarah tomorrow at 3pm")
-        if self.is_calendar_schedule_request(user_prompt):
-            return self.schedule_natural_language_event(user_prompt, context=context)
-
-        # Case 0: Mark email as read
-        if re.search(r"\bmark\b.*?\bread\b", p_lower):
-            m = re.search(r"\b(?:email|message|id|#)\b\s*[:=]?\s*([a-zA-Z0-9_\-]+)", user_prompt, re.IGNORECASE)
-            found_id = None
-            if m and m.group(1).lower() not in ["as", "read", "all", "processed", "emails", "messages"]:
-                found_id = m.group(1)
-            else:
-                m2 = re.search(r"\b(?:as\s+)?read\s+([a-zA-Z0-9_\-]+)", user_prompt, re.IGNORECASE)
-                if m2 and m2.group(1).lower() not in ["as", "read", "all", "processed", "emails", "messages"]:
-                    found_id = m2.group(1)
-                else:
-                    m3 = re.search(r"\bmark\s+([a-zA-Z0-9_\-]+)\s+(?:as\s+)?read", user_prompt, re.IGNORECASE)
-                    if m3 and m3.group(1).lower() not in ["as", "read", "all", "processed", "emails", "messages", "email"]:
-                        found_id = m3.group(1)
-
-            if found_id:
-                return self.mark_email_as_read(found_id)
-            return self.mark_processed_emails_as_read()
-
-        # Check for explicit full schedule / agenda / timeline requests first
-        is_visual_timeline = any(phrase in p_lower for phrase in [
-            "visual timeline", "timeline graphic", "calendar graphic", "calendar image", "timeline image", "draw timeline"
-        ])
-        is_explicit_agenda_request = is_visual_timeline or any(phrase in p_lower for phrase in [
-            "calendar agenda", "today's agenda", "todays agenda", "tomorrow's agenda", "tomorrows agenda",
-            "show agenda", "show my calendar", "schedule briefing", "my agenda", "daily agenda",
-            "agenda today", "agenda for today", "agenda tomorrow", "agenda for tomorrow",
-            "schedule today", "schedule for today", "schedule tomorrow", "schedule for tomorrow",
-            "what's on my calendar", "whats on my calendar", "day timeline", "today's timeline",
-            "tomorrow's timeline", "my timeline", "agenda on ", "schedule on ",
-        ])
-        if is_explicit_agenda_request:
-            req_date = self._resolve_requested_date(user_prompt)
-            self.report_status(context, f"Building timeline for {req_date.strftime('%b %d')}...")
-            return self.get_agenda_response(target_date=req_date, include_visual_png=is_visual_timeline)
-
-        # Case 1: Conversational Q&A about calendar events, schedule, provenance, or emails
-        # (e.g. "what is the coffee with Sarah event?", "why did you schedule it?", "where is it from?", "who is Sarah?", "when is my meeting?")
-        is_conversational_qa = bool(re.search(
-            r"\b(?:what|who|when|where|why|how|which|explain|details|tell me about|can you tell|where is it from|why did you|what is this|what is the|do i have|is there)\b",
-            p_lower
-        ))
-        if is_conversational_qa:
-            return self.answer_calendar_or_comms_question(user_prompt, context=context)
-
-        # Case 2: Email triage / unread messages explicitly (native-table minimalist widget + Approve/Snooze/Archive buttons)
-        if any(w in p_lower for w in ["email", "inbox", "gmail", "unread", "messages", "triage", "sweep"]):
-            from src.gateway.ui_cards import SlackCardBuilder
-            self.report_status(context, "Triaging inbox & drafting replies...")
-            triage = self.get_triaged_inbox_with_drafts()
-            agenda = self.workspace.get_todays_calendar_events()
-            analysis = self.workspace.analyze_calendar_schedule(agenda)
-            payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage, conflicts_data=analysis)
-            return {
-                "agent": self.name,
-                "text": payload["text"],
-                "blocks": payload.get("blocks"),
-                "attachments": payload.get("attachments"),
-                "triage": triage,
-            }
-
-        # Case 3: Explicit schedule briefing / agenda overview
-        if any(w in p_lower for w in ["agenda", "schedule", "calendar", "meetings", "free time", "conflicts", "overview"]):
-            req_date = self._resolve_requested_date(user_prompt)
-            self.report_status(context, f"Building timeline for {req_date.strftime('%b %d')}...")
-            return self.get_agenda_response(target_date=req_date)
-
-        # Case 4: Draft reply
-        if any(w in p_lower for w in ["reply", "respond", "draft email"]):
-            draft_res = self.draft_reply_to_email("email_202", custom_note=user_prompt)
-            return draft_res
-
-        # Default: Full Daily Comms Briefing (minimalist native-table widget)
         from src.gateway.ui_cards import SlackCardBuilder
-        agenda = self.workspace.get_todays_calendar_events()
-        analysis = self.workspace.analyze_calendar_schedule(agenda)
-        triage = self.workspace.triage_inbox()
-        payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage, conflicts_data=analysis)
+        self.report_status(context, "Drafting outbound email for approval...")
+        m_to = re.search(r"([a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,})", user_prompt)
+        to_email = args.get("to_email") or (m_to.group(1) if m_to else "recipient@example.com")
+        draft_prompt = (
+            f"Draft a clear, concise professional email based on this instruction from Abhishek:\n"
+            f"\"{user_prompt}\"\n\n"
+            f"Output EXACTLY two parts:\n"
+            f"SUBJECT: <concise subject line>\n"
+            f"BODY:\n<email body text starting with greeting, no markdown fences>"
+        )
+        raw_draft = self.generate_response(draft_prompt, context=context)
+        subj_m = re.search(r"SUBJECT:\s*(.+)", raw_draft)
+        subject = args.get("subject") or (subj_m.group(1).strip() if subj_m else "Follow-up from Abhishek")
+        body_text = raw_draft.split("BODY:", 1)[-1].strip() if "BODY:" in raw_draft else raw_draft.strip()
+        staged = self.workspace.send_email(
+            to=to_email,
+            subject=subject,
+            body=body_text,
+            approved_by_user=False,
+        )
+        blocks = SlackCardBuilder.build_outbound_email_approval_card(
+            action_key=staged["action_key"],
+            to_email=to_email,
+            subject=subject,
+            draft_body=body_text,
+        )
         return {
             "agent": self.name,
-            "text": payload["text"],
-            "blocks": payload.get("blocks"),
-            "attachments": payload.get("attachments"),
-            "agenda": agenda,
-            "triage": triage,
+            "status": "pending_approval",
+            "text": f"Outbound email staged for approval — To: {to_email} | Subject: {subject}",
+            "blocks": blocks,
         }
+
+    def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """LLM-first tool execution for Calendar & Gmail (no hardcoded keyword shortcuts)."""
+        from src.gateway.ui_cards import SlackCardBuilder
+
+        self.report_status(context, "Thinking about calendar & inbox request...")
+        plan = self.plan_tool_call(
+            user_prompt=user_prompt,
+            tools_catalog=self.TOOLS_CATALOG,
+            context=context,
+            extra_instructions=(
+                "- Choose `view_agenda` whenever the user wants to view their schedule/agenda/timeline for ANY date or range (today, tomorrow, Friday, this week, etc.), resolving `date` to exact YYYY-MM-DD.\n"
+                "- Choose `answer_comms_question` for specific questions (e.g., checking availability at a specific hour, asking who/why/where about an event or email).\n"
+                "- Choose `stage_outbound_email` for ANY request to send, write, or draft an email."
+            ),
+        )
+
+        if plan:
+            tool = plan.get("tool", "")
+            args = plan.get("args") or {}
+
+            if tool == "view_agenda":
+                req_date = args.get("date")
+                days = int(args.get("days") or 1)
+                visual_png = bool(args.get("visual_png", False))
+                self.report_status(context, f"Building timeline ({req_date or 'today'})...")
+                return self.get_agenda_response(target_date=req_date, days=days, include_visual_png=visual_png)
+
+            if tool == "triage_inbox":
+                self.report_status(context, "Triaging inbox & drafting replies...")
+                triage = self.get_triaged_inbox_with_drafts()
+                agenda = self.workspace.get_todays_calendar_events()
+                analysis = self.workspace.analyze_calendar_schedule(agenda)
+                payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage, conflicts_data=analysis)
+                return {
+                    "agent": self.name,
+                    "text": payload["text"],
+                    "blocks": payload.get("blocks"),
+                    "attachments": payload.get("attachments"),
+                    "triage": triage,
+                }
+
+            if tool == "schedule_event":
+                return self.schedule_natural_language_event(user_prompt, context=context)
+
+            if tool == "stage_outbound_email":
+                return self._stage_outbound_email_for_approval(user_prompt, args, context=context)
+
+            if tool == "propose_study_timeblocks":
+                return self.propose_study_timeblocks(days_ahead=int(args.get("days_ahead") or 4), context=context)
+
+            if tool == "meeting_dossier":
+                q = (args.get("event_query") or user_prompt).lower()
+                events = self.workspace.get_todays_calendar_events()
+                target_ev = next((ev for ev in events if any(tok in (ev.get("title") or "").lower() for tok in q.split() if len(tok) > 2)), None)
+                if not target_ev:
+                    target_ev = events[0] if events else {"title": args.get("event_query") or user_prompt, "time_human": "Upcoming"}
+                return self.generate_meeting_dossier(target_ev, context=context)
+
+            if tool == "mark_emails_read":
+                eid = args.get("email_id")
+                if eid:
+                    return self.mark_email_as_read(str(eid))
+                return self.mark_processed_emails_as_read()
+
+            if tool == "calendar_capabilities":
+                return self.get_calendar_capability_response()
+
+            if tool == "answer_comms_question":
+                return self.answer_calendar_or_comms_question(user_prompt, context=context)
+
+        # Offline fallback ONLY when Gemini API is unreachable/unconfigured
+        if self.is_calendar_capability_inquiry(user_prompt):
+            return self.get_calendar_capability_response()
+        if self.is_calendar_schedule_request(user_prompt):
+            return self.schedule_natural_language_event(user_prompt, context=context)
+        if any(w in user_prompt.lower() for w in ["email", "inbox", "gmail", "unread", "triage"]):
+            triage = self.workspace.triage_inbox()
+            agenda = self.workspace.get_todays_calendar_events()
+            payload = SlackCardBuilder.build_calendar_morning_payload(agenda, inbox_triage=triage)
+            return {"agent": self.name, "text": payload["text"], "blocks": payload.get("blocks"), "attachments": payload.get("attachments"), "triage": triage}
+        return self.get_agenda_response(target_date=self._resolve_requested_date(user_prompt))
 
     def answer_calendar_or_comms_question(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Answers natural language questions about calendar events, meetings, or emails using grounded context and Gemini."""

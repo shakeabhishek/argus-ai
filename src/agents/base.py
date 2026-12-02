@@ -222,6 +222,121 @@ class BaseAgent(ABC):
 
         return SlackFormatter.format_for_slack(self.fallback_response(user_prompt, context))
 
+    def plan_tool_call(
+        self,
+        user_prompt: str,
+        tools_catalog: str,
+        context: Optional[Dict[str, Any]] = None,
+        extra_instructions: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """LLM-first structured JSON tool & parameter planner (no brittle keyword shortcuts).
+
+        Uses fast Gemini Flash-Lite / primary models with cooldown-aware parallel failover to
+        reason about user intent, relative dates, and tool parameters. Returns:
+            {"tool": "<name>", "args": {...}, "reasoning": "..."}
+        or None if the LLM API is unavailable.
+        """
+        if not self._client or not user_prompt:
+            return None
+
+        import json
+        import re
+        import time
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
+        now_local = datetime.now(tz)
+        now_str = now_local.strftime("%A, %Y-%m-%d %I:%M %p %Z")
+        ch = (context or {}).get("channel", "")
+        thread_ctx = ((context or {}).get("thread_context") or "")[-1200:]
+        has_files = bool((context or {}).get("image_paths") or (context or {}).get("attached_file_context"))
+
+        planner_prompt = (
+            f"You are the intelligent Tool Router for {self.name} ({self.role}).\n"
+            f"Current Local Time: {now_str} (Timezone: {tz.key})\n"
+            f"Current Slack Channel: #{ch or 'dm'}\n"
+            f"Has Attached Image/File: {has_files}\n"
+        )
+        if thread_ctx:
+            planner_prompt += f"\nRecent Thread Context:\n{thread_ctx}\n"
+        if extra_instructions:
+            planner_prompt += f"\nRouting Guidance:\n{extra_instructions}\n"
+
+        planner_prompt += (
+            f"\nAvailable Tools:\n{tools_catalog}\n\n"
+            f"User Message: \"{user_prompt}\"\n\n"
+            f"Think carefully about what the user actually wants (resolve any relative dates like 'tomorrow', "
+            f"'this Friday', 'next week', 'day after tomorrow' into exact YYYY-MM-DD dates using Current Local Time above).\n"
+            f"Return STRICTLY valid JSON (no markdown fences, no commentary):\n"
+            f'{{"tool": "<exact_tool_name>", "args": {{}}, "reasoning": "<short 1-sentence reason>"}}'
+        )
+
+        # Prefer low-latency Flash-Lite models for routing so tool selection takes ~0.5-1.5s
+        now_ts = time.time()
+        candidate_models = [
+            m for m in [
+                "gemini-flash-lite-latest",
+                "gemini-3.5-flash-lite",
+                config.GEMINI_MODEL or "gemini-3.8-flash",
+                "gemini-3.6-flash",
+            ]
+            if self._model_cooldowns.get(m, 0) <= now_ts
+        ] or ["gemini-flash-lite-latest", "gemini-3.5-flash-lite"]
+
+        def _parse_json(raw: str) -> Optional[Dict[str, Any]]:
+            txt = (raw or "").strip()
+            txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+            m = re.search(r"\{[\s\S]*\}", txt)
+            if not m:
+                return None
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict) and obj.get("tool"):
+                if not isinstance(obj.get("args"), dict):
+                    obj["args"] = {}
+                return obj
+            return None
+
+        def _call_one(model_name: str) -> Dict[str, Any]:
+            from google.genai import types
+            resp = self._client.models.generate_content(
+                model=model_name,
+                contents=[planner_prompt],
+                config=types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                ),
+            )
+            parsed = _parse_json(resp.text if resp else "")
+            if parsed:
+                return parsed
+            raise ValueError(f"Unparseable planner JSON from {model_name}")
+
+        # Race top 2 fast models in parallel for sub-second routing
+        race_models = candidate_models[:2]
+        executor = ThreadPoolExecutor(max_workers=len(race_models))
+        fut_map = {executor.submit(_call_one, m): m for m in race_models}
+        try:
+            for fut in as_completed(fut_map, timeout=10):
+                mname = fut_map[fut]
+                try:
+                    result = fut.result()
+                    logger.info(f"[{self.name}] LLM Router ({mname}) -> tool={result.get('tool')} args={result.get('args')}")
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    return result
+                except Exception as e:
+                    err_s = str(e)
+                    if any(code in err_s for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
+                        self._model_cooldowns[mname] = time.time() + 90.0
+                    logger.debug(f"[{self.name}] Planner model '{mname}' failed: {e}")
+        except Exception as te:
+            logger.debug(f"[{self.name}] Planner race timed out: {te}")
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        return None
+
     def transcribe_audio(self, audio_bytes: bytes, mime_type: str = "audio/mp4") -> str:
         """Transcribes a Slack voice clip or audio attachment using Gemini multimodal audio."""
         if not self._client or not audio_bytes:

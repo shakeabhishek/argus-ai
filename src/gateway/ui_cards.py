@@ -337,21 +337,28 @@ class SlackCardBuilder:
         return enriched
 
     @classmethod
-    def _build_timeline_plan_block(cls, enriched: List[Dict[str, Any]], date_label: str) -> Dict[str, Any]:
+    def _build_timeline_plan_block(
+        cls,
+        enriched: List[Dict[str, Any]],
+        date_label: str,
+        multi_day: bool = False,
+    ) -> Dict[str, Any]:
         """Builds Slack's native `plan` vertical Timeline block with live past/now/upcoming status."""
         tasks = []
-        for e in enriched[:15]:
+        for e in enriched[:18]:
+            day_prefix = ""
+            if multi_day and e.get("start_dt"):
+                day_prefix = e["start_dt"].strftime("%a %b %d · ")
             if e["is_deadline"]:
-                # Preserve AM/PM on due time
                 if "–" in e["time_lbl"]:
                     st_p, en_p = [p.strip() for p in e["time_lbl"].split("–", 1)]
                     ap_m = re.search(r"\b(AM|PM)\b", en_p)
                     t_show = f"{st_p} {ap_m.group(1)}" if (ap_m and not any(x in st_p for x in ("AM", "PM"))) else st_p
                 else:
                     t_show = e["time_lbl"]
-                node_title = f"{t_show}  ·  Due: {e['title']}"
+                node_title = f"{day_prefix}{t_show}  ·  Due: {e['title']}"
             else:
-                node_title = f"{e['time_lbl']}  ·  {e['title']}"
+                node_title = f"{day_prefix}{e['time_lbl']}  ·  {e['title']}"
 
             detail_elems: List[Dict[str, Any]] = [
                 {"type": "text", "text": e["context"], "style": {"bold": True}}
@@ -382,7 +389,7 @@ class SlackCardBuilder:
 
         return {
             "type": "plan",
-            "title": f"Day Timeline — {date_label}",
+            "title": f"{'Schedule Timeline' if multi_day else 'Day Timeline'} — {date_label}",
             "tasks": tasks,
         }
 
@@ -425,8 +432,10 @@ class SlackCardBuilder:
         conflicts_data: Optional[Dict[str, Any]] = None,
         title: Optional[str] = None,
         target_date: Any = None,
+        days: int = 1,
     ) -> Dict[str, Any]:
-        """Builds the Interactive Day Timeline Agenda widget (`layout` KPI strip + `plan` Timeline + quick-join)."""
+        """Builds the Interactive Day/Multi-Day Timeline Agenda widget (`layout` KPI strip + `plan` Timeline + quick-join)."""
+        from datetime import timedelta
         tz = ZoneInfo("America/New_York")
         now_local = datetime.now(tz)
         if target_date is None:
@@ -436,9 +445,14 @@ class SlackCardBuilder:
         else:
             d_obj = target_date
 
-        current_date_str = d_obj.strftime("%A, %b %d")
-        is_today = d_obj == now_local.date()
-        due_kpi_lbl = "Due Today" if is_today else f"Due {d_obj.strftime('%b %d')}"
+        span_days = max(1, int(days or 1))
+        if span_days > 1:
+            end_d = d_obj + timedelta(days=span_days - 1)
+            current_date_str = f"{d_obj.strftime('%b %d')} – {end_d.strftime('%b %d')}"
+            due_kpi_lbl = "Due in Range"
+        else:
+            current_date_str = d_obj.strftime("%A, %b %d")
+            due_kpi_lbl = "Due Today" if d_obj == now_local.date() else f"Due {d_obj.strftime('%b %d')}"
         hdr = title or f"Agenda — {current_date_str}"
 
         enriched = cls._enrich_events(agenda_items)
@@ -458,7 +472,7 @@ class SlackCardBuilder:
         ]
 
         if enriched:
-            top_blocks.append(cls._build_timeline_plan_block(enriched, current_date_str))
+            top_blocks.append(cls._build_timeline_plan_block(enriched, current_date_str, multi_day=(span_days > 1)))
         else:
             top_blocks.append({
                 "type": "section",

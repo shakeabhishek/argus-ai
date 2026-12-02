@@ -1328,111 +1328,127 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
             "trace_id": ctx.get("_last_trace_id"),
         }
 
+    TOOLS_CATALOG = """
+1. answer_coursework_question
+   - When: User asks a conceptual, lecture, slide, syllabus, rubric, exam date/format, specific course assignment/deadline question, or uploaded an image/file to analyze. ALWAYS prefer this if the user mentions a specific course or document!
+   - Args: {"course_hint": "course name if mentioned else ''", "doc_hint": "document/lecture/assignment name if mentioned else ''"}
+2. view_deadlines
+   - When: User wants a global overview of upcoming CourseWorks deadlines/assignments across ALL courses (no specific course question).
+   - Args: {"timeframe": "today | tomorrow | this_week | all"}
+3. generate_mock_quiz_html
+   - When: User wants an interactive mock quiz / mock exam / practice test (especially specifying lecture ranges, number of questions, or HTML/solutions).
+   - Args: {}
+4. generate_practice_quiz
+   - When: User specifically wants Anki flashcards or conversational Socratic practice questions.
+   - Args: {}
+5. generate_exam_cheat_sheet
+   - When: User wants an exam cheat sheet, formula sheet, cram sheet, or downloadable PDF study guide.
+   - Args: {}
+6. propose_assignment_solve
+   - When: User asks Argus to solve, complete, or write worked solutions for an assignment/homework/case study (ALWAYS opens a confirmation button gate first — never auto-solves).
+   - Args: {}
+7. generate_pre_class_brief
+   - When: User wants a 3-minute pre-class prep brief or cold-call talking points for an upcoming class session.
+   - Args: {"course_hint": "course name if mentioned else ''"}
+8. list_indexed_materials
+   - When: User asks what course files, slides, lectures, or materials Argus has indexed in Qdrant.
+   - Args: {}
+9. sync_courseworks
+   - When: User explicitly asks to sync/crawl/download fresh materials from Columbia CourseWorks.
+   - Args: {}
+10. sync_gradescope_ed
+   - When: User explicitly asks to sync/scrape Gradescope or Ed Discussion.
+   - Args: {"target": "gradescope | ed | both"}
+11. sync_calendar_deadlines
+   - When: User asks to push/sync CourseWorks deadlines onto Google Calendar.
+   - Args: {}
+"""
+
+    def _build_deadlines_widget_response(self, timeframe: str = "all", context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        from src.gateway.ui_cards import SlackCardBuilder
+        self.report_status(context, "Checking CourseWorks deadlines...")
+        all_dl = self.get_upcoming_deadlines()
+        tf = (timeframe or "all").lower()
+        if tf == "today":
+            filtered_dl = [d for d in all_dl if "today" in (d.get("due_human") or "").lower() or "overdue" in (d.get("due_human") or "").lower()]
+            card_title = "Deadlines Due Today"
+        elif tf == "tomorrow":
+            filtered_dl = [d for d in all_dl if "tomorrow" in (d.get("due_human") or "").lower()]
+            card_title = "Deadlines Due Tomorrow"
+        elif tf == "this_week":
+            filtered_dl = [d for d in all_dl if float(d.get("hours_remaining", 999)) <= 24 * 7]
+            card_title = "Deadlines This Week"
+        else:
+            filtered_dl = all_dl
+            card_title = "Upcoming Deadlines"
+        payload = SlackCardBuilder.build_deadline_scan_payload(
+            deadlines=filtered_dl,
+            pending_todos=None,
+            title=card_title,
+        )
+        return {
+            "agent": self.name,
+            "text": payload["text"],
+            "blocks": payload.get("blocks"),
+            "attachments": payload.get("attachments"),
+            "deadlines": filtered_dl,
+        }
+
     def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        p_lower = user_prompt.lower()
+        """LLM-first academic tool router (no hardcoded keyword shortcuts)."""
+        self.report_status(context, "Thinking about academic request...")
+        plan = self.plan_tool_call(
+            user_prompt=user_prompt,
+            tools_catalog=self.TOOLS_CATALOG,
+            context=context,
+            extra_instructions=(
+                "- If the user asks about a SPECIFIC course's exam, assignment, syllabus, or concept (e.g. 'when is the FP&A exam?'), ALWAYS pick `answer_coursework_question`, NOT `view_deadlines`.\n"
+                "- Only pick `view_deadlines` when asking for a global deadline overview across courses.\n"
+                "- If the user asks to solve an assignment/homework/case, ALWAYS pick `propose_assignment_solve`.\n"
+                "- If the user asks to create/generate a mock quiz, practice exam, or quiz for specific lectures/questions, pick `generate_mock_quiz_html`."
+            ),
+        )
 
-        # Delegate general calendar capability questions and natural language scheduling
-        from src.agents.comms_calendar import CommsCalendarAgent
-        if CommsCalendarAgent.is_calendar_capability_inquiry(user_prompt):
-            cal_agent = CommsCalendarAgent(self.workspace)
-            return cal_agent.get_calendar_capability_response()
+        if plan:
+            tool = plan.get("tool", "")
+            args = plan.get("args") or {}
 
-        if CommsCalendarAgent.is_calendar_schedule_request(user_prompt):
-            cal_agent = CommsCalendarAgent(self.workspace)
-            return cal_agent.schedule_natural_language_event(user_prompt, context=context)
-
-        # Case 0: Gradescope / Ed Discussion sync via Playwright sidecar
-        if any(w in p_lower for w in ["sync gradescope", "gradescope sync", "pull gradescope", "sync ed", "ed discussion", "ed sync", "scrape gradescope", "scrape ed"]):
-            target = "gradescope" if "gradescope" in p_lower and "ed" not in p_lower else (
-                "ed" if "ed" in p_lower and "gradescope" not in p_lower else "both"
-            )
-            return self.sync_gradescope_and_ed(target=target, context=context)
-
-        # Case 0a: Button-Gated Assignment Solver (NEVER auto-solves without clicking [Solve & Generate Document]!)
-        if re.search(r"\b(?:solve|do\s+my|complete|write\s+solutions?\s+for)\b", p_lower) and any(
-            w in p_lower for w in ["assignment", "homework", "hw", "problem set", "case", "p1", "p2", "p3", "p4", "c1", "c2", "c3", "c4", "c5", "wilkerson", "liza davis", "vyaderm"]
-        ):
-            return self.propose_assignment_solve(user_prompt, context=context)
-
-        # Case 0b: Exam Cheat-Sheet Generator (PDF + Markdown export)
-        if any(w in p_lower for w in ["cheat sheet", "cheatsheet", "study sheet", "formula sheet", "cram sheet", "exam guide"]):
-            return self.generate_exam_cheat_sheet(user_prompt, context=context)
-
-        # Case 0c: Interactive HTML Mock Quiz Generator (with shareable link) OR Anki flashcards
-        if any(w in p_lower for w in ["mock quiz", "mock exam", "practice test", "html quiz", "generate a quiz", "create a quiz", "make a quiz", "quiz for"]):
-            return self.generate_mock_quiz_html(user_prompt, context=context)
-        if any(w in p_lower for w in ["quiz me", "practice quiz", "practice questions", "test me on", "flashcards", "anki"]):
-            if re.search(r"\b\d+\s*questions?\b|lectures?\s*\d+", p_low := p_lower):
+            if tool == "answer_coursework_question":
+                return self.answer_coursework_question(user_prompt, context=context)
+            if tool == "view_deadlines":
+                return self._build_deadlines_widget_response(timeframe=args.get("timeframe", "all"), context=context)
+            if tool == "generate_mock_quiz_html":
                 return self.generate_mock_quiz_html(user_prompt, context=context)
-            return self.generate_practice_quiz(user_prompt, context=context)
+            if tool == "generate_practice_quiz":
+                return self.generate_practice_quiz(user_prompt, context=context)
+            if tool == "generate_exam_cheat_sheet":
+                return self.generate_exam_cheat_sheet(user_prompt, context=context)
+            if tool == "propose_assignment_solve":
+                return self.propose_assignment_solve(user_prompt, context=context)
+            if tool == "generate_pre_class_brief":
+                target_c = args.get("course_hint") or self._resolve_target_course(user_prompt, context) or user_prompt
+                return self.generate_pre_class_brief(target_c, session_title=user_prompt, context=context)
+            if tool == "list_indexed_materials":
+                return self._list_indexed_materials(user_prompt)
+            if tool == "sync_courseworks":
+                sync_res = self.sync_courseworks_materials()
+                return {"agent": self.name, "text": sync_res["text"], "sync_data": sync_res}
+            if tool == "sync_gradescope_ed":
+                return self.sync_gradescope_and_ed(target=args.get("target", "both"), context=context)
+            if tool == "sync_calendar_deadlines":
+                return self.sync_deadlines_to_calendar()
 
-        # Case 0d: Pre-Class Prep Brief
-        if any(w in p_lower for w in ["pre-class", "pre class", "prep me for class", "prep brief", "cold call", "class prep"]):
-            target_c = self._resolve_target_course(user_prompt, context) or user_prompt
-            return self.generate_pre_class_brief(target_c, session_title=user_prompt, context=context)
-
-        # Case 1: Explicit Academic Deadlines / CourseWorks calendar sync
-        is_academic_cal_sync = (
-            "calendar" in p_lower and any(w in p_lower for w in ["sync", "deadline", "coursework", "assignment", "quiz", "reading", "add"])
-        ) or any(phrase in p_lower for phrase in [
-            "sync deadlines", "sync courseworks to calendar", "sync courseworks calendar",
-            "add deadlines to calendar", "sync academic calendar", "sync assignments to calendar",
-            "add my coursework to calendar", "schedule deadlines", "cal sync",
-        ])
-        if is_academic_cal_sync:
-            return self.sync_deadlines_to_calendar()
-
-        # Case 2: CourseWorks sync / crawl request
-        if any(w in p_lower for w in ["sync", "crawl", "download", "pull courseworks", "fetch materials", "coursework sync", "cw sync"]):
-            sync_res = self.sync_courseworks_materials()
-            return {
-                "agent": self.name,
-                "text": sync_res["text"],
-                "sync_data": sync_res,
-            }
-
-        # Case 3: General Deadlines / upcoming assignments across ALL courses
-        # IMPORTANT: If the user is asking about a specific course or document (e.g. "when is the next Artificial Intelligence assignment due?"),
-        # route to grounded answer_coursework_question so we check that course's syllabus and assignment PDFs instead of an ungrounded global list!
-        target_course_check = self._resolve_target_course(user_prompt, context)
-        target_doc_check = self._resolve_target_document(user_prompt, context, target_course=target_course_check)
-        if not target_course_check and not target_doc_check and any(w in p_lower for w in ["deadline", "deadlines", "due", "milestone", "todo", "todos"]):
-            from src.gateway.ui_cards import SlackCardBuilder
-            self.report_status(context, "Checking CourseWorks deadlines...")
-            all_dl = self.get_upcoming_deadlines()
-            if "today" in p_lower:
-                filtered_dl = [d for d in all_dl if "today" in (d.get("due_human") or "").lower() or "overdue" in (d.get("due_human") or "").lower()]
-                card_title = "Deadlines Due Today"
-            elif "tomorrow" in p_lower:
-                filtered_dl = [d for d in all_dl if "tomorrow" in (d.get("due_human") or "").lower()]
-                card_title = "Deadlines Due Tomorrow"
-            else:
-                filtered_dl = all_dl
-                card_title = "Upcoming Deadlines"
-            payload = SlackCardBuilder.build_deadline_scan_payload(
-                deadlines=filtered_dl,
-                pending_todos=None,
-                title=card_title,
-            )
-            return {
-                "agent": self.name,
-                "text": payload["text"],
-                "blocks": payload.get("blocks"),
-                "attachments": payload.get("attachments"),
-                "deadlines": filtered_dl,
-            }
-
-        # Case 4: Materials inventory / listing questions
-        is_inventory_question = any(phrase in p_lower for phrase in [
-            "what materials", "what files", "what do you have", "what have you indexed",
-            "what access", "list materials", "list files", "show materials", "show files",
-            "which files", "which materials", "what documents", "what slides",
-            "what lectures", "what readings", "inventory",
-        ])
-        if is_inventory_question:
-            return self._list_indexed_materials(user_prompt)
-
-        # Case 5: Grounded Coursework RAG Q&A
+        # Offline fallback ONLY when Gemini API is unreachable
+        p_lower = user_prompt.lower()
+        if re.search(r"\b(?:solve|complete|write\s+solutions?\s+for)\b", p_lower) and any(w in p_lower for w in ["assignment", "homework", "hw", "case"]):
+            return self.propose_assignment_solve(user_prompt, context=context)
+        if any(w in p_lower for w in ["mock quiz", "mock exam", "practice test", "html quiz"]):
+            return self.generate_mock_quiz_html(user_prompt, context=context)
+        if any(w in p_lower for w in ["cheat sheet", "formula sheet"]):
+            return self.generate_exam_cheat_sheet(user_prompt, context=context)
+        if any(w in p_lower for w in ["deadline", "deadlines", "due"]) and not self._resolve_target_course(user_prompt, context):
+            tf = "today" if "today" in p_lower else ("tomorrow" if "tomorrow" in p_lower else "all")
+            return self._build_deadlines_widget_response(timeframe=tf, context=context)
         return self.answer_coursework_question(user_prompt, context=context)
 
     def _list_indexed_materials(self, user_prompt: str) -> Dict[str, Any]:
