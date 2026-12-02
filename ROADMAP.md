@@ -10,28 +10,28 @@ This roadmap outlines the progressive evolution of **Argus** from its core found
 | :--- | :--- | :--- | :--- |
 | **Phase 1** | **Core Foundation & Swarm Scaffolding** | Architecture, 6 Specialists, Slack Bolt Gateway | ✅ **Completed** |
 | **Phase 2** | **Memory & Vector Infrastructure** | Qdrant Container, arXiv Ingestion, StateGraph DAG | ✅ **Completed** |
-| **Phase 3** | **Specialist Deep Dives (Current)** | Academic RAG, Apollo Lead Gen, GitHub Radar | 🔄 **Up Next** |
-| **Phase 4** | **External Comms & Integrations** | Google Workspace / Outlook, Canvas LMS | ⏳ **Queued** |
+| **Phase 3** | **Specialist Deep Dives** | CourseWorks RAG, Google Workspace, Apollo, GitHub Radar | ✅ **Completed** |
+| **Phase 4** | **Live Slack & Mobile Operations** | Slack Socket Mode, Mobile Testing, Cron Triggers | 🔄 **Current Focus** |
 | **Phase 5** | **Autonomous Self-Improvement** | Fine-tuning, Local Ollama/Gemma Fallback | ⏳ **Future** |
 
 ---
 
-## 🎯 Phase 3: The Immediate Build Menu (Pick Your Priority)
+## 🎯 Phase 3: The Immediate Build Menu
 
-### 1. Academic Co-Pilot & Coursework RAG Engine 📚
+### 1. Academic Co-Pilot & Coursework RAG Engine 📚 (✅ Completed)
 * **Objective:** Ground Argus on your exact syllabi, lecture slides, and homework rubrics.
 * **Architecture:**
-  * File watcher on `data/academic_docs/` for automatic ingestion.
-  * Multi-format document parser (`pypdf`, Markdown, text).
-  * Sliding-window semantic chunker with course and lecture metadata tagging.
+  * File watcher & scanner on `data/academic_docs/` for automatic ingestion.
+  * Columbia CourseWorks LMS crawler (`src/services/courseworks_client.py`) supporting API tokens and browser session cookies.
+  * Multi-format document parser (`pypdf`, Markdown, text) & sliding-window semantic chunker (`src/services/academic_ingestor.py`).
   * Qdrant collection partition (`domain="academic"`).
 * **Deliverable:**
-  * Ask: *"Explain slide 14 of lecture 3"* or *"What invariants are tested in Lab 2?"* ➔ Argus quotes your professor's slides verbatim with citations.
-  * Proactive deadline reminders: 72h, 24h, and 3h before assignments are due.
+  * Ask: *"Explain slide 14 of lecture 3"* or *"What invariants are tested in Lab 2?"* ➔ Argus quotes your professor's slides verbatim with source citations (`[Course | File | Slide]`).
+  * Proactive deadline reminders: 72h, 24h, and 3h urgency alerts with CourseWorks synchronization.
 
 ---
 
-### 2. Apollo API & Automated Recruiter Lead Gen 🎯
+### 2. Apollo API & Automated Recruiter Lead Gen 🎯 (✅ Completed)
 * **Objective:** Power the cold outreach pipeline with real, verified engineering leads.
 * **Architecture:**
   * `src/services/apollo_client.py` connecting to Apollo’s People Search API.
@@ -45,27 +45,29 @@ This roadmap outlines the progressive evolution of **Argus** from its core found
 
 ---
 
-### 3. GitHub Trending & Systems Release Scanner 🐙
+### 3. GitHub Trending & Systems Release Scanner 🐙 (✅ Completed)
 * **Objective:** Expand the AI Knowledge Radar beyond papers into open-source code and kernels.
 * **Architecture:**
-  * Scrapes GitHub GraphQL / REST API for trending repositories in `python`, `cuda`, `c++`.
+  * Scrapes GitHub REST API for releases & trending repositories (`src/services/github_scanner.py`).
   * Monitors releases for: `vllm-project/vllm`, `sgl-project/sglang`, `triton-lang/triton`, `Dao-AILab/flash-attention`.
-  * Diffs changelogs to extract performance benchmarks, new kernel PRs, and architectural shifts.
+  * Synthesizes changelogs, GPU kernel PRs, and architectural shifts into morning briefings.
 * **Deliverable:**
-  * Real-time Slack alert when a major AI infrastructure framework releases a new version.
-  * Daily summary of the top 3 fastest-growing AI systems repos on GitHub.
+  * Real-time framework alerts when a major AI infrastructure engine releases a new version.
+  * Daily summary of trending AI systems repos on GitHub.
 
 ---
 
-### 4. Executive Calendar & Email Assistant (Google Workspace / Outlook) 📬
+### 4. Executive Calendar & Email Assistant (Google Workspace / Outlook) 📬 (✅ Completed)
 * **Objective:** Automate daily agenda triage and priority email handling.
 * **Architecture:**
-  * Google Calendar API / Microsoft Graph API integration.
-  * Meeting conflict detection & smart buffer calculation.
-  * Priority Inbox classifier: Flags emails from professors, recruiters, and collaborators while silencing newsletters.
+  * Google Calendar API & Gmail API integration (`src/services/google_workspace.py`).
+  * Meeting conflict detection & tight turnaround (<15 min buffer) calculation.
+  * Priority Inbox classifier: Flags emails from professors (`.edu`) and recruiters while silencing newsletters.
+  * One-click reply drafts generated for high-priority threads.
+  * Automated OAuth setup script (`scripts/setup_google_auth.py`).
 * **Deliverable:**
-  * 8:00 AM Morning Slack Briefing: Schedule breakdown + tight turnaround alerts.
-  * One-click reply drafts for pending emails.
+  * 8:00 AM Morning Briefing: Schedule breakdown + tight turnaround alerts.
+  * Interactive one-click reply drafts for pending emails.
 
 ---
 

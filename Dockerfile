@@ -20,7 +20,7 @@ COPY config.py main.py README.md PROJECT_STATE.md ./
 COPY src/ ./src/
 
 # Ensure runtime directories exist
-RUN mkdir -p /app/data /app/data/qdrant_storage /app/data/academic_docs
+RUN mkdir -p /app/data /app/data/qdrant_storage /app/data/academic_docs /app/data/browser_sessions
 
 # Default run command
 CMD ["python", "main.py"]

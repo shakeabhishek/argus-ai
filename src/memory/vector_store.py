@@ -11,16 +11,17 @@ logger = logging.getLogger(__name__)
 
 def generate_deterministic_embedding(text: str, dim: int = 384) -> List[float]:
     """Generates a normalized deterministic vector from text (fallback when embedding model is offline)."""
+    import re
     # Simple hash-based frequency projection for zero-dependency vectorization
     vec = [0.0] * dim
-    words = text.lower().split()
+    words = re.findall(r"[a-z0-9]+", text.lower())
     if not words:
         return vec
 
     for i, word in enumerate(words):
         h = int(hashlib.md5(word.encode("utf-8")).hexdigest(), 16)
         idx = h % dim
-        vec[idx] += 1.0 / (1.0 + 0.1 * i)
+        vec[idx] += 1.0 / (1.0 + 0.05 * i)
 
     # Normalize vector to unit length (L2 norm)
     norm = math.sqrt(sum(x * x for x in vec))
@@ -117,9 +118,12 @@ class ArgusVectorStore:
         self,
         query: str,
         domain: Optional[str] = None,
+        user_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        course: Optional[str] = None,
         limit: int = 5,
     ) -> List[Dict[str, Any]]:
-        """Performs semantic cosine similarity search with optional payload domain filtering."""
+        """Performs semantic cosine similarity search with optional payload domain, user_id, filename, and course filtering."""
         query_vector = generate_deterministic_embedding(query, dim=self.DEFAULT_DIM)
 
         search_payload: Dict[str, Any] = {
@@ -128,15 +132,18 @@ class ArgusVectorStore:
             "with_payload": True,
         }
 
+        filter_must = []
         if domain:
-            search_payload["filter"] = {
-                "must": [
-                    {
-                        "key": "domain",
-                        "match": {"value": domain},
-                    }
-                ]
-            }
+            filter_must.append({"key": "domain", "match": {"value": domain}})
+        if user_id:
+            filter_must.append({"key": "user_id", "match": {"value": user_id}})
+        if filename:
+            filter_must.append({"key": "filename", "match": {"value": filename}})
+        if course:
+            filter_must.append({"key": "course", "match": {"value": course}})
+
+        if filter_must:
+            search_payload["filter"] = {"must": filter_must}
 
         res = self._http_request("POST", f"/collections/{self.collection_name}/points/search", search_payload)
         if not res or "result" not in res:
@@ -145,6 +152,7 @@ class ArgusVectorStore:
         results = []
         for point in res["result"]:
             results.append({
+                "id": point.get("id") or point.get("payload", {}).get("doc_id"),
                 "score": point.get("score", 0.0),
                 "payload": point.get("payload", {}),
             })
@@ -156,3 +164,22 @@ class ArgusVectorStore:
         if res and "result" in res:
             return res["result"]
         return {}
+
+    def delete_document(self, doc_id: str) -> bool:
+        """Deletes a single document by its doc_id."""
+        return self.delete_documents([doc_id])
+
+    def delete_documents(self, doc_ids: List[str]) -> bool:
+        """Deletes multiple documents from Qdrant by their doc_ids."""
+        if not doc_ids:
+            return True
+        point_ids = [int(hashlib.md5(d.encode("utf-8")).hexdigest()[:15], 16) for d in doc_ids]
+        payload = {"points": point_ids}
+        res = self._http_request("POST", f"/collections/{self.collection_name}/points/delete?wait=true", payload)
+        return bool(res and res.get("status") == "ok")
+
+    def delete_collection(self) -> bool:
+        """Deletes the Qdrant collection."""
+        res = self._http_request("DELETE", f"/collections/{self.collection_name}")
+        return bool(res and res.get("status") == "ok")
+

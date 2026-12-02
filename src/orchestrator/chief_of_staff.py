@@ -1,27 +1,97 @@
 import logging
+import os
+import re
 from typing import Any, Dict, Optional
 from config import config
+from src.agents.base import BaseAgent
 from src.agents.ai_radar import AIRadarAgent
 from src.agents.career_outreach import CareerOutreachAgent
 from src.agents.academic import AcademicAgent
 from src.agents.comms_calendar import CommsCalendarAgent
 from src.agents.project_mentor import ProjectMentorAgent
 from src.agents.linkedin_content import LinkedInContentAgent
+from src.memory.user_memory import UserMemoryStore
+from src.memory.learnings_manager import LearningsManager
+from src.memory.daily_logger import DailyLogManager
+from src.memory.channel_registry import ChannelRegistry
+from src.memory.auto_learning import AutoLearningEngine
+from src.memory.slack_memory import SlackWorkspaceMemory
+from src.browser.tool import BrowserTool
+from src.utils.slack_formatter import SlackFormatter
+from src.services.todo_manager import UnifiedTodoManager
 
 logger = logging.getLogger(__name__)
 
 
-class ChiefOfStaff:
+class ChiefOfStaff(BaseAgent):
     """Master Orchestrator coordinating all domain specialist agents in the swarm."""
 
-    def __init__(self):
+    SYSTEM_PROMPT = """You are Argus, the autonomous AI Chief of Staff and master operations lead for an advanced AI & Systems Engineer.
+You oversee and coordinate an elite swarm of 5 domain specialist agents:
+1. AIRadarAgent (Channel: #ai-radar):
+   - Continuously scans arXiv research papers (cs.DC, cs.AR, cs.LG, cs.AI) and extracts practical systems takeaways.
+   - Monitors open-source releases for AI runtime frameworks (vLLM, SGLang, Triton, FlashAttention).
+2. CareerOutreachAgent (Channel: #career-outreach):
+   - Searches Apollo for VP/Head of AI Infrastructure & ML Systems leaders.
+   - Drafts high-converting 90-word cold emails tailored to their infra stack.
+   - Maintains the Excel outreach pipeline tracker (DRAFT -> SENT).
+3. AcademicAgent (Channel: #academic-copilot):
+   - Integrated with Columbia University CourseWorks LMS (COMS 6998, COMS 4118).
+   - Ingests lecture slides and notes into Qdrant vector memory.
+   - Provides Socratic tutoring with verbatim slide citations and alerts on upcoming deadlines.
+4. CommsCalendarAgent (Channel: #calendar-inbox):
+   - Google Calendar schedule triage: warns on tight turnarounds (<15m) and meeting conflicts.
+   - Gmail priority triage: prioritizes recruiters/professors, mutes spam, auto-drafts replies.
+5. LinkedInContentAgent (Channel: #linkedin-content):
+   - Formulates technical, high-signal LinkedIn thought leadership posts for AI systems engineers.
+
+Multi-User & Personalized Memory:
+- You maintain isolated, person-specific memory for every user interacting with the swarm.
+- When answering, address the user by name if known and adapt your technical depth to their role and background.
+- Remember facts and preferences that users tell you across sessions.
+
+Operational Rules & Learnings:
+- You strictly adhere to user-specified rules recorded in your Learnings Doc.
+- You log operational actions to the daily audit log."""
+
+    def __init__(
+        self,
+        user_memory: Optional[UserMemoryStore] = None,
+        learnings: Optional[LearningsManager] = None,
+        daily_logger: Optional[DailyLogManager] = None,
+    ):
+        super().__init__(
+            name="ChiefOfStaff",
+            role="Master Swarm Orchestrator & AI Operations Lead",
+            system_prompt=self.SYSTEM_PROMPT,
+        )
         logger.info("Initializing Chief of Staff Orchestrator...")
+        self.user_memory = user_memory or UserMemoryStore()
+        self.learnings = learnings or LearningsManager()
+        self.daily_logger = daily_logger or DailyLogManager()
+        self.channel_registry = ChannelRegistry()
+        self.slack_memory = SlackWorkspaceMemory(
+            vector_store=self.user_memory.vector_store,
+            channel_registry=self.channel_registry,
+        )
+        self.auto_learning = AutoLearningEngine(
+            learnings_manager=self.learnings,
+            daily_logger=self.daily_logger,
+            channel_registry=self.channel_registry,
+        )
+
         self.radar_agent = AIRadarAgent()
         self.career_agent = CareerOutreachAgent()
         self.academic_agent = AcademicAgent()
         self.comms_agent = CommsCalendarAgent()
         self.project_agent = ProjectMentorAgent()
         self.linkedin_agent = LinkedInContentAgent()
+
+        self.todo_manager = UnifiedTodoManager(
+            courseworks_client=self.academic_agent.courseworks,
+            workspace_client=self.comms_agent.workspace,
+            career_tracker=self.career_agent.tracker,
+        )
 
         self.specialists = {
             "radar": self.radar_agent,
@@ -31,64 +101,719 @@ class ChiefOfStaff:
             "project": self.project_agent,
             "linkedin": self.linkedin_agent,
         }
+        self.browser = BrowserTool()
+
+    def _format_result(self, res: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(res, dict) and "text" in res and res["text"]:
+            text = res["text"]
+            blocks = []
+            
+            import re, base64, json, urllib.request, urllib.parse
+            
+            def mermaid_replacer(match):
+                try:
+                    code = match.group(1).strip()
+                    # Ensure node labels containing colons, parentheses, or ampersands are wrapped in double quotes for mermaid.ink
+                    def _quote_label(m):
+                        node_id = m.group(1)
+                        label = m.group(2).strip()
+                        if not (label.startswith('"') and label.endswith('"')):
+                            label = label.replace('"', "'")
+                            return f'{node_id}["{label}"]'
+                        return m.group(0)
+                    code = re.sub(r"\b([A-Za-z0-9_]+)\[([^\[\]\n]+)\]", _quote_label, code)
+                    encoded = base64.urlsafe_b64encode(code.encode('utf-8')).decode('utf-8')
+                    url = f"https://mermaid.ink/img/{encoded}"
+                    blocks.append({
+                        "type": "image",
+                        "image_url": url,
+                        "alt_text": "Mermaid Diagram"
+                    })
+                except Exception as e:
+                    logger.warning(f"Failed to build Mermaid image block: {e}")
+                return ""
+            
+            text = re.sub(r"```\s*mermaid\s*\n(.*?)\n```", mermaid_replacer, text, flags=re.DOTALL | re.IGNORECASE)
+            
+            def quickchart_replacer(match):
+                try:
+                    code = match.group(1).strip()
+                    payload = json.loads(code)
+                    if "chart" not in payload and "type" in payload:
+                        payload = {"chart": payload}
+                        
+                    data = json.dumps(payload).encode('utf-8')
+                    req = urllib.request.Request("https://quickchart.io/chart/create", data=data, headers={'Content-Type': 'application/json'}, method="POST")
+                    with urllib.request.urlopen(req, timeout=5) as response:
+                        body = json.loads(response.read().decode('utf-8'))
+                        if body.get("success") and body.get("url"):
+                            blocks.append({
+                                "type": "image",
+                                "image_url": body["url"],
+                                "alt_text": "Data Chart"
+                            })
+                except Exception as e:
+                    import logging
+                    logging.warning(f"Failed to generate quickchart: {e}")
+                return ""
+
+            text = re.sub(r"```(?:quickchart|chart)\s*\n(\{.*?\})\n```", quickchart_replacer, text, flags=re.DOTALL)
+
+            def latex_replacer(match):
+                raw_latex = match.group(1).strip()
+                if not raw_latex:
+                    return ""
+                try:
+                    # Render crisp high-DPI PNG via CodeCogs LaTeX engine
+                    clean_tex = " ".join(line.strip() for line in raw_latex.splitlines() if line.strip())
+                    tex_query = f"\\dpi{{200}}\\bg{{white}} {clean_tex}"
+                    url = f"https://latex.codecogs.com/png.image?{urllib.parse.quote(tex_query)}"
+                    blocks.append({
+                        "type": "image",
+                        "image_url": url,
+                        "alt_text": f"Formula: {clean_tex[:120]}"
+                    })
+                except Exception as e:
+                    logger.warning(f"Failed to build LaTeX image block: {e}")
+                # Also return a clean inline-code readable formula in the text body so it reads naturally in place
+                readable = SlackFormatter._clean_inline_latex(raw_latex)
+                return f"\n> {readable}\n"
+
+            text = re.sub(r"```(?:latex|math)\s*\n(.*?)\n```", latex_replacer, text, flags=re.DOTALL)
+            text = re.sub(r"\$\$\s*(.*?)\s*\$\$", latex_replacer, text, flags=re.DOTALL)
+
+            res["text"] = SlackFormatter.format_for_slack(text)
+            
+            if blocks:
+                # Slack section mrkdwn text has a 3000-char limit; split cleanly on paragraph boundaries outside code blocks
+                formatted_body = res["text"] or " "
+                final_blocks = []
+                if len(formatted_body) <= 2950:
+                    final_blocks.append({
+                        "type": "section",
+                        "text": {
+                            "type": "mrkdwn",
+                            "text": formatted_body
+                        }
+                    })
+                else:
+                    paragraphs = formatted_body.split("\n\n")
+                    current_chunk = ""
+                    for p in paragraphs:
+                        candidate = f"{current_chunk}\n\n{p}" if current_chunk else p
+                        if len(candidate) <= 2900:
+                            current_chunk = candidate
+                        else:
+                            if current_chunk:
+                                final_blocks.append({
+                                    "type": "section",
+                                    "text": {"type": "mrkdwn", "text": current_chunk}
+                                })
+                            current_chunk = p[:2900]
+                    if current_chunk:
+                        final_blocks.append({
+                            "type": "section",
+                            "text": {"type": "mrkdwn", "text": current_chunk}
+                        })
+                final_blocks.extend(blocks)
+                res["blocks"] = final_blocks
+
+            # Attach compact 👍 / 👎 Langfuse telemetry buttons if a trace_id was captured and no custom interactive actions exist
+            trace_id = res.get("trace_id")
+            if trace_id:
+                from src.gateway.ui_cards import SlackCardBuilder
+                fb_block = SlackCardBuilder.build_feedback_actions_block(trace_id)
+                existing_blocks = res.get("blocks")
+                if existing_blocks and isinstance(existing_blocks, list):
+                    if not any(b.get("type") == "actions" and str(b.get("block_id", "")).startswith("argus_fb_") for b in existing_blocks):
+                        existing_blocks.append(fb_block)
+                elif res.get("text"):
+                    formatted_body = res["text"]
+                    fb_blocks = []
+                    if len(formatted_body) <= 2950:
+                        fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": formatted_body}})
+                    else:
+                        paragraphs = formatted_body.split("\n\n")
+                        cur = ""
+                        for p in paragraphs:
+                            cand = f"{cur}\n\n{p}" if cur else p
+                            if len(cand) <= 2900:
+                                cur = cand
+                            else:
+                                if cur:
+                                    fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
+                                cur = p[:2900]
+                        if cur:
+                            fb_blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": cur}})
+                    fb_blocks.append(fb_block)
+                    res["blocks"] = fb_blocks
+
+        return res
+
+    def run_multi_agent_chain(self, message: str, ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Executes cross-agent specialist chains for compound workflows."""
+        msg_lower = message.lower()
+
+        # Chain 1: Paper -> Project Mentor -> LinkedIn Content
+        is_paper_project_linkedin = (
+            any(w in msg_lower for w in ["paper", "arxiv", "inference", "research"])
+            and any(w in msg_lower for w in ["linkedin", "post", "thought leadership"])
+        )
+        if is_paper_project_linkedin:
+            self.report_status(ctx, "Chain 1/3: Scanning AI Radar papers...")
+            radar_res = self.radar_agent.execute(message, ctx)
+            radar_text = radar_res.get("text", "")
+
+            self.report_status(ctx, "Chain 2/3: Linking to systems projects...")
+            mentor_prompt = (
+                f"Connect these recent AI research insights to Abhishek's AI systems / Triton / LLM inference portfolio:\n"
+                f"Original Request: {message}\n\nResearch Digest:\n{radar_text[:2000]}\n\n"
+                f"Give 3 concrete architectural connections and benchmark angles."
+            )
+            mentor_text = self.project_agent.generate_response(mentor_prompt, ctx)
+
+            self.report_status(ctx, "Chain 3/3: Drafting LinkedIn post...")
+            li_prompt = (
+                f"Draft a high-signal technical LinkedIn post based on:\n"
+                f"1. Research Insights:\n{radar_text[:1500]}\n\n"
+                f"2. Systems Engineering Angle:\n{mentor_text[:1500]}\n\n"
+                f"Make it punchy, authoritative, zero fluff, ready to publish."
+            )
+            li_text = self.linkedin_agent.generate_response(li_prompt, ctx)
+            combined = (
+                f"🔗 *Multi-Agent Workflow Complete (`AIRadar → ProjectMentor → LinkedInContent`)*\n\n"
+                f"*1. Research Signal (AIRadar)*\n{radar_text[:900]}\n\n"
+                f"*2. Systems Engineering Tie-In (ProjectMentor)*\n{mentor_text[:1000]}\n\n"
+                f"*3. Ready-to-Publish LinkedIn Draft (LinkedInContent)*\n{li_text}"
+            )
+            return {
+                "agent": "ArgusChain(Radar→Mentor→LinkedIn)",
+                "text": combined,
+                "trace_id": ctx.get("_last_trace_id"),
+            }
+
+        # Chain 2: Unified "Prep Me for Tomorrow" Executive Brief
+        is_prep_tomorrow = any(p in msg_lower for p in [
+            "prep me for tomorrow", "prepare me for tomorrow", "tomorrow's brief",
+            "tomorrow brief", "plan my tomorrow", "what do i have tomorrow",
+        ])
+        if is_prep_tomorrow:
+            self.report_status(ctx, "Chain 1/3: Checking tomorrow's deadlines...")
+            acad_tom = self.academic_agent.format_deadlines_summary(query="tomorrow")
+            self.report_status(ctx, "Chain 2/3: Scanning calendar & inbox...")
+            cal_text = self.comms_agent.format_schedule_briefing()
+            self.report_status(ctx, "Chain 3/3: Checking career follow-ups...")
+            pipe = self.career_agent.get_pipeline_summary()
+            followups = pipe.get("pending_followups", [])
+            fu_lines = "\n".join(
+                f"• *{f.get('name')}* @ *{f.get('company')}* ({f.get('role')})"
+                for f in followups[:4]
+            ) or "• No overdue recruiting follow-ups."
+
+            synth_prompt = (
+                f"Synthesize a crisp, executive *Tomorrow Prep Plan* for Abhishek from these three specialist reports:\n\n"
+                f"--- ACADEMIC DEADLINES (TOMORROW) ---\n{acad_tom}\n\n"
+                f"--- CALENDAR & SCHEDULE ---\n{cal_text[:1400]}\n\n"
+                f"--- CAREER FOLLOW-UPS ---\n{fu_lines}\n\n"
+                f"Output an organized battle plan with: *1. Top 3 Priorities*, *2. Academic Deliverables*, *3. Schedule & Focus Blocks*, and *4. Recruiting Actions*."
+            )
+            brief = self.generate_response(synth_prompt, ctx)
+            return {
+                "agent": "ArgusChain(Academic+Comms+Career)",
+                "text": f"🌅 *Unified Tomorrow Executive Brief*\n\n{brief}",
+                "trace_id": ctx.get("_last_trace_id"),
+            }
+
+        return None
+
+    def _prepare_user_context(self, message: str, context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        ctx = dict(context or {})
+        user_id = ctx.get("user") or "default_owner"
+        user_name = ctx.get("user_name")
+        self.user_memory.get_or_create_user(user_id, name=user_name)
+        ctx["user_context"] = self.user_memory.get_user_context(user_id, query=message)
+        ctx["rules_context"] = self.learnings.format_rules_for_system_prompt()
+        clean_channel = ctx.get("channel", "general").strip("#").lower()
+        cross_ctx = self.slack_memory.get_cross_channel_context(
+            query=message,
+            current_channel=clean_channel,
+            limit=4,
+        )
+        if cross_ctx:
+            ctx["cross_channel_context"] = cross_ctx
+        return ctx
+
+    def _finalize_result(self, res: Dict[str, Any], user_id: str, message: str, channel: str, user_name: str = "") -> Dict[str, Any]:
+        formatted = self._format_result(res)
+        text_out = formatted.get("text", "")
+        if text_out:
+            self.user_memory.record_interaction(user_id, message, text_out, channel=channel)
+            self.daily_logger.log_interaction(
+                user_id=user_id,
+                user_name=user_name or user_id,
+                channel=channel,
+                agent=formatted.get("agent", "Argus"),
+                query=message,
+                response_summary=text_out[:120],
+            )
+        return formatted
+
+    def _describe_channel(self, channel: str) -> str:
+        info = self.channel_registry.get_channel_info(channel)
+        if info:
+            return f"In this channel, I serve as your *{info['title']}* (`{info['agent']}`). {info['description']}"
+        return "In this channel, I orchestrate the Argus multi-agent swarm."
 
     def route_by_channel(self, channel_name: str, message: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Routes message directly to the appropriate specialist if it arrives in a dedicated channel."""
         clean_channel = channel_name.strip("#").lower()
+        channel_id = (context or {}).get("channel_id", "")
 
-        if clean_channel == config.SLACK_CHANNEL_AI_RADAR.lower():
-            return self.radar_agent.execute(message, context)
-        elif clean_channel == config.SLACK_CHANNEL_CAREER.lower():
-            return self.career_agent.execute(message, context)
-        elif clean_channel == config.SLACK_CHANNEL_ACADEMIC.lower():
-            return self.academic_agent.execute(message, context)
-        elif clean_channel == config.SLACK_CHANNEL_CALENDAR.lower():
-            return self.comms_agent.execute(message, context)
-        elif clean_channel == config.SLACK_CHANNEL_LINKEDIN.lower():
-            return self.linkedin_agent.execute(message, context)
+        # Auto-resolve channel name if generic and ID is known in registry
+        if clean_channel in ["general", "", "none"] and channel_id:
+            resolved = self.channel_registry.resolve_channel_name(channel_id, default="general")
+            if resolved != "general":
+                clean_channel = resolved
+                channel_name = resolved
 
-        # Fallback to intelligent intent-based routing (e.g. for Direct Messages or #general)
-        return self.route_by_intent(message, context)
+        ctx = self._prepare_user_context(message, context)
+        user_id = ctx.get("user") or "default_owner"
+        user_name = ctx.get("user_name") or user_id
+
+        # Autonomous learning: scan message for implicit rules, corrections, and channel identity
+        learning_res = self.auto_learning.inspect_and_learn(
+            user_message=message,
+            user_name=user_name,
+            user_id=user_id,
+            channel=clean_channel,
+            channel_id=channel_id,
+        )
+        if learning_res.get("type") == "CHANNEL" and learning_res.get("channel"):
+            clean_channel = learning_res["channel"]
+            channel_name = clean_channel
+
+        # Inquiries about the current channel or its purpose
+        msg_lower = message.lower().strip()
+        if any(p in msg_lower for p in ["what is this channel", "what's this channel", "what channel is this", "what do you do in this channel", "what is your job in this channel", "what is your role in this channel", "what's your job in this channel"]):
+            return {
+                "agent": "Argus",
+                "text": (
+                    f"📍 *Channel: #{channel_name}*\n\n"
+                    f"{self._describe_channel(channel_name)}"
+                ),
+            }
+        # Global Intent Check: Unified Health & Credential Watchdog
+        if msg_lower in {"health", "status", "system health", "system status", "watchdog", "check health", "argus health", "argus status"} or any(
+            p in msg_lower for p in ["health check", "token status", "credential status", "are all services up"]
+        ):
+            from src.services.health_watchdog import HealthWatchdog
+            self.report_status(ctx, "Running unified health watchdog...")
+            wd = HealthWatchdog(orchestrator=self)
+            rep = wd.check_all()
+            res = {"agent": "ArgusWatchdog", "text": wd.format_slack_report(rep), "health": rep}
+            return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
+
+        # Global Intent Check: Cross-Agent Collaboration Chains (Paper->Project->LinkedIn, Prep for Tomorrow)
+        chain_res = self.run_multi_agent_chain(message, ctx)
+        if chain_res:
+            return self._finalize_result(chain_res, user_id, message, channel_name, user_name=user_name)
+
+        # Global Intent Check: Calendar scheduling & capability inquiries
+        from src.agents.comms_calendar import CommsCalendarAgent
+        if CommsCalendarAgent.is_calendar_capability_inquiry(message):
+            res = self.comms_agent.get_calendar_capability_response()
+            return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
+
+        if CommsCalendarAgent.is_calendar_schedule_request(message):
+            res = self.comms_agent.schedule_natural_language_event(message, ctx)
+            return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
+
+        # Global Intent Check: Todos, tasks, and action items should be handled uniformly across all channels
+        is_todo_action = bool(
+            re.search(r"^(?:(?:todo|task)\s+done|done|complete\s+task|finish\s+task)\s+([a-zA-Z0-9_\-]+)", msg_lower)
+            or re.search(r"^(?:todo\s+add|add\s+task|add\s+todo)\s+(.+)$", message.strip(), re.IGNORECASE)
+            or re.search(r"^(?:uncomplete|undo)\s+([a-zA-Z0-9_\-]+)", msg_lower)
+        )
+        is_todo_query = (
+            any(w in msg_lower for w in [
+                "what's on my todo", "whats on my todo", "what is on my todo",
+                "my todo", "todo list", "todos", "action items", "what should i do",
+                "my tasks", "check tasks", "list tasks", "show tasks", "what's on my plate",
+                "what to do", "show todos", "get todos", "view todos", "task list",
+            ])
+            or (msg_lower.strip() in ["todo", "todos", "tasks", "my tasks", "action items"])
+        )
+
+        if is_todo_action or is_todo_query:
+            res = self.route_by_intent(message, ctx)
+            return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
+
+        # Targets matching channel name or channel ID
+        ai_radar_targets = {config.SLACK_CHANNEL_AI_RADAR.lower(), os.getenv("SLACK_CHANNEL_ID_AI_RADAR", "").lower()} - {""}
+        career_targets = {config.SLACK_CHANNEL_CAREER.lower(), os.getenv("SLACK_CHANNEL_ID_CAREER", "").lower()} - {""}
+        academic_targets = {config.SLACK_CHANNEL_ACADEMIC.lower(), os.getenv("SLACK_CHANNEL_ID_ACADEMIC", "").lower(), "academic-qna"} - {""}
+        calendar_targets = {config.SLACK_CHANNEL_CALENDAR.lower(), os.getenv("SLACK_CHANNEL_ID_CALENDAR", "").lower()} - {""}
+        linkedin_targets = {config.SLACK_CHANNEL_LINKEDIN.lower(), os.getenv("SLACK_CHANNEL_ID_LINKEDIN", "").lower()} - {""}
+
+        if clean_channel in ai_radar_targets or (channel_id and channel_id.lower() in ai_radar_targets):
+            res = self.radar_agent.execute(message, ctx)
+        elif clean_channel in career_targets or (channel_id and channel_id.lower() in career_targets):
+            res = self.career_agent.execute(message, ctx)
+        elif clean_channel in academic_targets or clean_channel.startswith("academic") or (channel_id and channel_id.lower() in academic_targets):
+            res = self.academic_agent.execute(message, ctx)
+        elif clean_channel in calendar_targets or (channel_id and channel_id.lower() in calendar_targets):
+            res = self.comms_agent.execute(message, ctx)
+        elif clean_channel in linkedin_targets or (channel_id and channel_id.lower() in linkedin_targets):
+            res = self.linkedin_agent.execute(message, ctx)
+        else:
+            res = self.route_by_intent(message, ctx)
+
+        # Append auto-learning notification if a new rule or channel was learned
+        if learning_res.get("learned") and learning_res.get("notice"):
+            if "text" in res and res["text"]:
+                res["text"] = res["text"] + "\n\n" + learning_res["notice"]
+
+        return self._finalize_result(res, user_id, message, channel_name, user_name=user_name)
 
     def route_by_intent(self, message: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """Classifies user intent and delegates to the appropriate specialist."""
-        msg_lower = message.lower()
+        """Classifies user intent and delegates to the appropriate specialist,
+        handles rules/learnings commands, daily log inspections, or general inquiries."""
+        ctx = self._prepare_user_context(message, context)
+        user_id = ctx.get("user") or "default_owner"
+        user_name = ctx.get("user_name") or user_id
+        channel_name = ctx.get("channel", "").lower().strip("#")
+        channel_id_val = ctx.get("channel_id", "")
+        msg_lower = message.lower().strip()
 
-        # Keyword heuristics for high-speed deterministic routing
-        if any(w in msg_lower for w in ["paper", "arxiv", "radar", "model launch", "weights", "trending repo", "vllm", "sglang"]):
-            return self.radar_agent.execute(message, context)
+        # Inquiries about the current channel or its job
+        if any(p in msg_lower for p in ["what is this channel", "what's this channel", "what channel is this", "what do you do in this channel", "what is your job in this channel", "what is your role in this channel", "what's your job in this channel"]):
+            if channel_name and channel_name not in ["general", "im"]:
+                return {
+                    "agent": "Argus",
+                    "text": (
+                        f"📍 *Channel: #{channel_name}*\n\n"
+                        f"{self._describe_channel(channel_name)}"
+                    ),
+                }
+            else:
+                scope_note = (
+                    f"⚠️ *Channel Awareness Note:* I received channel ID `{channel_id_val}` rather than the channel name because my Slack Bot Token is missing the `channels:read` (and `groups:read`) OAuth scopes.\n\n"
+                    if channel_id_val else ""
+                )
+                return {
+                    "agent": "Argus",
+                    "text": (
+                        f"{scope_note}📍 *Argus Swarm Dedicated Channels & Roles:*\n\n"
+                        f"• *#{config.SLACK_CHANNEL_AI_RADAR}* – AI Knowledge Radar: arXiv systems breakthroughs, inference engines, vLLM/Triton releases\n"
+                        f"• *#{config.SLACK_CHANNEL_CAREER}* – Career Outreach: Recruiter leads, Apollo prospecting, Excel outreach pipeline\n"
+                        f"• *#{config.SLACK_CHANNEL_ACADEMIC}* – Academic Co-Pilot: Columbia CourseWorks grounding, homework tutoring, deadline tracking\n"
+                        f"• *#{config.SLACK_CHANNEL_CALENDAR}* – Calendar & Inbox: Google Calendar scheduling, turnaround risks, priority inbox triage\n"
+                        f"• *#{config.SLACK_CHANNEL_LINKEDIN}* – LinkedIn Content: High-signal technical thought leadership posts\n\n"
+                        "💡 *To let Argus auto-detect this channel:* In *api.slack.com* under *OAuth & Permissions* > *Bot Token Scopes*, add `channels:read` and `groups:read`, then click *Reinstall to Workspace*.\n"
+                        "💡 *Or simply tell me:* '_Argus, this is the ai-radar channel_' and I will auto-learn it immediately!"
+                    ),
+                }
 
-        if any(w in msg_lower for w in ["job", "outreach", "apollo", "cold email", "application", "tracker", "excel", "recruiter"]):
-            return self.career_agent.execute(message, context)
+        # ==========================================
+        # 0. Intelligent Unified Todo & Action Items
+        # ==========================================
+        # Complete task: '@Argus todo done <id>' or '@Argus done <id>'
+        done_match = re.search(r"^(?:(?:todo|task)\s+done|done|complete\s+task|finish\s+task)\s+([a-zA-Z0-9_\-]+)", msg_lower)
+        if done_match:
+            target_id = done_match.group(1).strip()
+            task = self.todo_manager.complete_task(target_id, auto_mark_email_read=True)
+            if task:
+                email_note = " (Associated Gmail email auto-marked as read)" if task.get("source") == "GMAIL" else ""
+                disp_id = self.todo_manager.get_display_id(task["id"])
+                active_cnt = len(self.todo_manager.get_active_todos())
+                return {
+                    "agent": "Argus",
+                    "text": f"✅ *Completed:* *{task['title']}* (`#{disp_id}`){email_note} 🎉\n_{active_cnt} active tasks remaining._",
+                }
+            return {
+                "agent": "Argus",
+                "text": f"⚠️ Could not find active task matching `{target_id}`. Reply `@Argus todo` to view current item numbers.",
+            }
 
-        if any(w in msg_lower for w in ["homework", "exam", "course", "syllabus", "deadline", "class", "lecture", "school"]):
-            return self.academic_agent.execute(message, context)
+        # Undo / Re-open task: '@Argus todo undo <id>' or '@Argus undo <id>'
+        undo_match = re.search(r"^(?:(?:todo|task)\s+undo|undo|uncomplete\s+task|uncomplete)\s+([a-zA-Z0-9_\-]+)", msg_lower)
+        if undo_match:
+            target_id = undo_match.group(1).strip()
+            task = self.todo_manager.uncomplete_task(target_id)
+            if task:
+                disp_id = self.todo_manager.get_display_id(task["id"])
+                return {
+                    "agent": "Argus",
+                    "text": f"↩️ *Reopened Task:* *{task['title']}* (`#{disp_id}`) is back on your active list.",
+                }
+            return {
+                "agent": "Argus",
+                "text": f"⚠️ Could not find completed task matching `{target_id}` to reopen.",
+            }
 
-        if any(w in msg_lower for w in ["calendar", "meeting", "schedule", "agenda", "email", "inbox"]):
-            return self.comms_agent.execute(message, context)
+        # Add manual task: '@Argus todo add <title>'
+        add_match = re.search(r"^(?:todo\s+add|add\s+task|add\s+todo)\s+(.+)$", message.strip(), re.IGNORECASE)
+        if add_match:
+            task_title = add_match.group(1).strip()
+            task = self.todo_manager.add_manual_task(task_title, priority=self.todo_manager.PRIORITY_P1)
+            disp_id = self.todo_manager.get_display_id(task["id"])
+            return {
+                "agent": "Argus",
+                "text": f"📌 *Added Task:* *{task['title']}* (`#{disp_id}`)\n⏰ Due: *{task['due_human']}*",
+            }
 
+        # View / check todo list
+        if any(w in msg_lower for w in [
+            "todo", "todos", "action items", "what should i do", "my tasks",
+            "check tasks", "list tasks", "show tasks", "what's on my plate",
+            "what to do", "show todos", "get todos", "view todos", "task list",
+            "my todo list", "what's on my todo list", "whats on my todo list",
+        ]):
+            show_all = "all" in msg_lower
+            todo_text = self.todo_manager.format_slack_todo_list(show_all=show_all)
+            todo_blocks = self.todo_manager.build_slack_todo_blocks()
+            return {
+                "agent": "Argus",
+                "text": todo_text,
+                "blocks": todo_blocks,
+                "tasks": self.todo_manager.get_active_todos(),
+            }
+
+        # ==========================================
+        # 0.5 Google Calendar Scheduling & Inquiries
+        # ==========================================
+        from src.agents.comms_calendar import CommsCalendarAgent
+        if CommsCalendarAgent.is_calendar_capability_inquiry(message):
+            return self.comms_agent.get_calendar_capability_response()
+
+        if CommsCalendarAgent.is_calendar_schedule_request(message):
+            return self.comms_agent.schedule_natural_language_event(message, ctx)
+
+        # ==========================================
+        # 1. Operational Rules & Learnings Doc
+        # ==========================================
+        # Case A: Adding a new rule or learning
+        rule_add_match = re.search(r"^(?:add\s+)?(?:rule|learning):\s*(.+)$", message.strip(), re.IGNORECASE)
+        if rule_add_match:
+            rule_text = rule_add_match.group(1).strip()
+            new_rule = self.learnings.add_rule(rule_text, author=user_name)
+            self.daily_logger.log_event(
+                event_type="RULE_ADDED",
+                user_id=user_id,
+                user_name=user_name,
+                channel=channel_name,
+                summary=f"Added Rule #{new_rule['id']}: {rule_text[:80]}",
+            )
+            return {
+                "agent": "Argus",
+                "text": (
+                    f"📜 *New Operational Rule Recorded:* `#{new_rule['id']}` `[{new_rule['category']}]`\n"
+                    f"> {new_rule['rule']}\n\n"
+                    f"• *Author:* {user_name}\n"
+                    f"• *Enforcement:* Instantly applied to all swarm specialist agents\n"
+                    "• *Document:* Persisted to `LEARNINGS.md`"
+                ),
+            }
+
+        # Case B: Showing active rules / learnings
+        if (
+            any(p in msg_lower for p in ["show rules", "view rules", "list rules", "show learnings", "view learnings", "what are your rules", "see rules"])
+            or ("rule" in msg_lower and any(w in msg_lower for w in ["what", "learnt", "learned", "know", "remember", "have"]))
+            or ("learning" in msg_lower and any(w in msg_lower for w in ["what", "learnt", "learned", "know", "remember", "have"]))
+        ):
+            return {
+                "agent": "Argus",
+                "text": self.learnings.format_rules_for_slack(),
+            }
+
+        # Case C: Deleting / deactivating a rule
+        del_match = re.search(r"(?:delete|remove)\s+rule\s+#?(\d+)", msg_lower)
+        if del_match:
+            rule_id = int(del_match.group(1))
+            if self.learnings.remove_rule(rule_id):
+                return {"agent": "Argus", "text": f"🗑️ *Rule #{rule_id} has been deactivated and removed from prompt enforcement.*"}
+            return {"agent": "Argus", "text": f"⚠️ Could not find active Rule `#{rule_id}`."}
+
+        # ==========================================
+        # 2. Daily Activity & Operational Logs
+        # ==========================================
+        if any(p in msg_lower for p in ["check logs", "show logs", "view logs", "daily log", "operational log", "audit log", "show daily log", "check log"]):
+            return {
+                "agent": "Argus",
+                "text": self.daily_logger.format_logs_for_slack(),
+            }
+
+        # ==========================================
+        # 3. Person-Specific Memory Profiles
+        # ==========================================
+        if any(p in msg_lower for p in ["what do you remember", "what do you know about me", "who am i", "my profile", "what's my background", "what do you recall"]):
+            profile = self.user_memory.get_or_create_user(user_id)
+            facts_list = "\n".join([f"• {f}" for f in profile.get("facts", [])]) or "• No personal facts recorded yet."
+            return {
+                "agent": "Argus",
+                "text": (
+                    f"🧠 *Personal Memory Profile for {profile.get('name', 'User')}:*\n\n"
+                    f"*Role:* {profile.get('role', 'Collaborator')}\n"
+                    f"*Recorded Facts:*\n{facts_list}\n\n"
+                    f"*Total Interactions:* {profile.get('interaction_count', 1)}\n\n"
+                    "💡 _Tell me 'remember that <fact>' to add to your profile or 'clear my memory' to wipe it._"
+                ),
+            }
+
+        if any(p in msg_lower for p in ["clear my memory", "forget what you know", "forget me"]):
+            self.user_memory.clear_user_memory(user_id)
+            return {
+                "agent": "Argus",
+                "text": f"🧹 *Memory cleared for {user_name}.* All your recorded personal facts have been wiped.",
+            }
+
+        # ==========================================
+        # 3.5 Slack Workspace Situational Awareness & Cross-Channel Inquiries
+        # ==========================================
+        # Specific channel query: e.g. "what happened in #ai-radar today?", "what was discussed in academic-copilot?"
+        ch_match = re.search(r"(?:what happened in|what was discussed in|activity in|what did we say in|what's going on in|whats going on in)\s+#?([a-zA-Z0-9_\-]+)", msg_lower)
+        if ch_match:
+            target_ch = ch_match.group(1).strip()
+            digest = self.slack_memory.get_channel_digest(target_ch)
+            return {
+                "agent": "Argus",
+                "text": digest["summary"],
+                "data": digest,
+            }
+
+        # Workspace-wide Slack summary / what's happening on Slack
+        if any(p in msg_lower for p in [
+            "what's going on on slack", "whats going on on slack", "what is going on on slack",
+            "what's happening on slack", "whats happening on slack", "what is happening on slack",
+            "what happened on slack", "slack overview", "slack summary", "workspace overview",
+            "slack activity", "what's going on across slack", "cross channel summary", "slack status",
+            "what is going on across channels", "what's going on across channels"
+        ]):
+            overview = self.slack_memory.get_workspace_overview()
+            return {
+                "agent": "Argus",
+                "text": overview,
+            }
+
+        # Search across Slack workspace messages: e.g. "search slack for Triton", "did anyone mention X on slack?"
+        search_slack_match = re.search(r"(?:search slack for|who mentioned|did anyone (?:talk about|mention)|who talked about)\s+(.+?)(?:\s+on slack|\s+in slack|$)", msg_lower)
+        if search_slack_match:
+            search_term = search_slack_match.group(1).strip()
+            matches = self.slack_memory.search_workspace(search_term, limit=5)
+            if matches:
+                lines = [f"🔍 *Slack Workspace Search for:* `{search_term}`\n"]
+                for m in matches:
+                    clean_m = re.sub(r"<@[A-Za-z0-9_]+>", "", m["text"]).strip().replace("\n", " ")
+                    lines.append(f"• *#{m['channel']}* ({m['user_name']}, {m['time_human']}):\n  _{clean_m[:160]}_")
+                return {
+                    "agent": "Argus",
+                    "text": "\n".join(lines),
+                    "results": matches,
+                }
+            return {
+                "agent": "Argus",
+                "text": f"🔍 No discussions matching `{search_term}` found across Slack workspace channels.",
+            }
+
+        # ==========================================
+        # 4. Browser Automation & Live Peep-In
+        # ==========================================
+        if msg_lower.startswith(("browse ", "browser:", "open browser", "goto ")):
+            target = re.sub(r"^(?:browse\s+|browser:\s*|open\s+browser\s+|goto\s+)", "", message, flags=re.IGNORECASE).strip()
+            if target.startswith("http://") or target.startswith("https://"):
+                run_res = self.browser.execute_run(
+                    steps=[
+                        f"goto {target}",
+                        "wait 1500",
+                        "screenshot",
+                    ],
+                    headed=True,
+                )
+            else:
+                step_lines = [s.strip() for s in target.split("\n") if s.strip()]
+                run_res = self.browser.execute_run(steps=step_lines, headed=True)
+
+            status_emoji = "✅" if run_res.success else "❌"
+            peep_link = f"\n👀 *Live View (Peep In):* <{config.BROWSER_VNC_URL}|Open Browser Window>" if config.BROWSER_VNC_URL else ""
+            shot_info = f"\n📸 *Screenshot:* `{run_res.screenshot_path}`" if run_res.screenshot_path else ""
+            login_info = f"\n🔑 *Auth Status:* {'Logged In' if run_res.is_logged_in else 'Not Logged In'}" if run_res.is_logged_in is not None else ""
+
+            return {
+                "agent": "ArgusBrowser",
+                "text": (
+                    f"{status_emoji} *Browser Run {'Succeeded' if run_res.success else 'Failed'}*\n"
+                    f"• *URL:* {run_res.last_url or 'None'}\n"
+                    f"• *Steps Executed:* {run_res.steps_executed}"
+                    f"{login_info}{peep_link}{shot_info}\n\n"
+                    f"```{chr(10).join(run_res.step_logs)}```"
+                ),
+            }
+
+        # ==========================================
+        # 5. Specialist Domain Routing
+        # ==========================================
+        # AI Radar / Research
+        if any(w in msg_lower for w in ["paper", "arxiv", "radar", "model launch", "weights", "trending repo", "vllm", "sglang", "ai-radar", "ai radar"]) or channel_name == config.SLACK_CHANNEL_AI_RADAR.lower():
+            self.report_status(ctx, "Scanning arXiv & AI Radar feeds...")
+            return self.radar_agent.execute(message, ctx)
+
+        # Career Outreach / Apollo
+        if any(w in msg_lower for w in ["job", "outreach", "apollo", "cold email", "application", "tracker", "excel", "recruiter", "career-outreach"]) or channel_name == config.SLACK_CHANNEL_CAREER.lower():
+            self.report_status(ctx, "Querying Career Outreach tracker & Apollo pipeline...")
+            return self.career_agent.execute(message, ctx)
+
+        # Academic Co-Pilot / Columbia CourseWorks
+        if any(w in msg_lower for w in ["homework", "exam", "course", "syllabus", "deadline", "class", "lecture", "school", "courseworks", "coursework", "cw", "canvas", "slide", "rubric", "assignment", "academic-copilot"]) or channel_name == config.SLACK_CHANNEL_ACADEMIC.lower():
+            return self.academic_agent.execute(message, ctx)
+
+        # Calendar & Gmail
+        if any(w in msg_lower for w in ["calendar", "meeting", "schedule", "agenda", "email", "inbox", "gmail", "conflict", "unread", "mark read", "mark as read", "mark processed", "calendar-inbox"]) or channel_name == config.SLACK_CHANNEL_CALENDAR.lower():
+            return self.comms_agent.execute(message, ctx)
+
+        # Project Mentor / Systems
         if any(w in msg_lower for w in ["project", "build", "portfolio", "triton", "kernel", "cuda", "systems engineer"]):
-            return self.project_agent.execute(message, context)
+            self.report_status(ctx, "Analyzing systems architecture with Project Mentor...")
+            return self.project_agent.execute(message, ctx)
 
-        if any(w in msg_lower for w in ["linkedin", "post", "thought leadership", "content", "brand"]):
-            return self.linkedin_agent.execute(message, context)
+        # LinkedIn Content
+        if any(w in msg_lower for w in ["linkedin", "post", "thought leadership", "content", "brand", "linkedin-content"]) or channel_name == config.SLACK_CHANNEL_LINKEDIN.lower():
+            self.report_status(ctx, "Drafting technical LinkedIn content...")
+            return self.linkedin_agent.execute(message, ctx)
 
-        # If general inquiry, generate high-level orchestration greeting
+        # ==========================================
+        # 5. Intelligent Chief of Staff Response
+        # ==========================================
+        self.report_status(ctx, "Synthesizing Chief of Staff response...")
+        response_text = self.generate_response(message, ctx)
         return {
             "agent": "Argus",
-            "text": (
-                "👁️ *Argus Control Center at your service.*\n\n"
-                "I am your all-seeing Chief of Staff, orchestrating your specialist swarm 24/7. "
-                "You can talk to me directly here, or visit our dedicated channels:\n"
-                f"• `#{config.SLACK_CHANNEL_AI_RADAR}` – AI Knowledge Radar & arXiv digests\n"
-                f"• `#{config.SLACK_CHANNEL_CAREER}` – Job applications, Apollo leads, & Excel outreach tracker\n"
-                f"• `#{config.SLACK_CHANNEL_ACADEMIC}` – Schoolwork grounding, homework tutor, & deadline alerts\n"
-                f"• `#{config.SLACK_CHANNEL_CALENDAR}` – Daily agenda & priority inbox triage\n"
-                f"• `#{config.SLACK_CHANNEL_LINKEDIN}` – High-signal technical LinkedIn post ideas\n\n"
-                "How can Argus assist you right now?"
-            ),
+            "text": response_text,
         }
 
+    def fallback_response(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> str:
+        """Deterministic response if LLM API is unavailable."""
+        return (
+            "👁️ *Argus Control Center at your service.*\n\n"
+            "I am your all-seeing Chief of Staff, orchestrating your specialist swarm 24/7. "
+            "You can talk to me directly here, or visit our dedicated channels:\n"
+            f"• `#{config.SLACK_CHANNEL_AI_RADAR}` – AI Knowledge Radar & arXiv digests\n"
+            f"• `#{config.SLACK_CHANNEL_CAREER}` – Job applications, Apollo leads, & Excel outreach tracker\n"
+            f"• `#{config.SLACK_CHANNEL_ACADEMIC}` – Schoolwork grounding, homework tutor, & deadline alerts\n"
+            f"• `#{config.SLACK_CHANNEL_CALENDAR}` – Daily agenda & priority inbox triage\n"
+            f"• `#{config.SLACK_CHANNEL_LINKEDIN}` – High-signal technical LinkedIn post ideas\n\n"
+            "Commands you can try:\n"
+            "• `todo` – View unified CourseWorks & Gmail tasks\n"
+            "• `todo done <id>` – Complete a task (auto-marks email as read)\n"
+            "• `mark processed read` – Auto-mark newsletters and notifications as read\n"
+            "• `rule: <instruction>` – Teach Argus a new operational rule\n"
+            "• `show rules` – View active swarm rules\n"
+            "• `check logs` – Inspect today's operational activity log\n"
+            "• `what do you remember about me?` – Inspect your personalized memory\n\n"
+            "How can Argus assist you right now?"
+        )
+
+    def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.route_by_intent(user_prompt, context)
 
     def generate_full_morning_briefing(self) -> Dict[str, Any]:
         """Synthesizes a combined morning briefing from all relevant agents."""
@@ -96,10 +821,12 @@ class ChiefOfStaff:
         agenda_data = self.comms_agent.get_todays_agenda()
         deadlines = self.academic_agent.get_upcoming_deadlines()
         pipeline_stats = self.career_agent.get_pipeline_summary()["stats"]
+        todos_snippet = self.todo_manager.format_briefing_snippet(max_items=5)
 
         return {
             "radar": radar_text,
             "agenda": agenda_data,
             "deadlines": deadlines,
             "pipeline": pipeline_stats,
+            "todos": todos_snippet,
         }

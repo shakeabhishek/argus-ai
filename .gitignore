@@ -25,17 +25,52 @@ wheels/
 
 # Environment variables & secrets
 .env
+.env.*
+!.env.example
 *.key
 *.pem
+credentials.json
+token.json
+client_secret*.json
+*.token
+*.credential
+*.credentials
+*token*.json
+*credential*.json
+*secret*.json
+!client_secret*.json.example
 
 # Data & Runtime Files
 data/*.xlsx
 data/*.csv
-data/*.db
-*.db
+data/*.json
+data/*.jsonl
+data/*.db*
+data/*.sqlite*
+*.db*
+*.sqlite*
+data/pg_data/
 data/qdrant_storage/
 data/cache/
+data/browser_sessions/
+data/logs/
+data/quizzes/
+data/exports/
+data/academic_docs/*
+!data/academic_docs/.gitkeep
 *.log
+LEARNINGS.md
+
+# One-off local patch/scratch scripts
+patch_*.py
+fix_*.py
+hn_test.py
+reddit_test.py
+test_academic_thread.py
+delete_oh_events.py
+progress.py
+reauth_google.py
+run_sync.py
 
 
 

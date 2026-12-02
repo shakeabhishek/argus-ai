@@ -18,6 +18,22 @@ services:
       - QDRANT__LOG_LEVEL=INFO
 
   # ----------------------------------------------------------------------------
+  # 1.5. Postgres: Main relational database for thread-safe state storage
+  # ----------------------------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    container_name: argus-postgres
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=argus
+      - POSTGRES_PASSWORD=argus_secret
+      - POSTGRES_DB=argus_db
+    volumes:
+      - ./data/pg_data:/var/lib/postgresql/data:z
+    ports:
+      - "5432:5432"
+
+  # ----------------------------------------------------------------------------
   # 2. Argus Core: Swarm Daemon (Slack Socket Mode, Orchestrator, Schedulers)
   # ----------------------------------------------------------------------------
   argus-core:
@@ -28,13 +44,45 @@ services:
     restart: unless-stopped
     depends_on:
       - qdrant
+      - browser
+      - postgres
     env_file:
       - .env
     environment:
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      - BROWSER_WS_ENDPOINT=ws://browser:3000
+      - BROWSER_VNC_URL=http://localhost:6080/vnc.html
+      - ACADEMIC_DOCS_DIR=/documents/columbia/fall 2026/argus
       - PYTHONUNBUFFERED=1
+      - DATABASE_URL=postgresql://argus:argus_secret@postgres:5432/argus_db
     volumes:
       - ./data:/app/data:z
       - ./src:/app/src:z
+      - ./main.py:/app/main.py:z
+      - ./tests:/app/tests:ro
+      - ./LEARNINGS.md:/app/LEARNINGS.md:z
+      - ./credentials.json:/app/credentials.json:ro
+      - ./token.json:/app/token.json:rw
+      - /Users/shakeitabhishek/Documents/columbia/Fall 2026/argus:/documents/columbia/fall 2026/argus:z
+    ports:
+      - "8000:8000"
     command: ["python", "main.py"]
+
+  # ----------------------------------------------------------------------------
+  # 3. Argus Browser: Dedicated Playwright Sidecar with Live noVNC Peep-In
+  # ----------------------------------------------------------------------------
+  browser:
+    build:
+      context: ./docker/browser
+      dockerfile: Dockerfile
+    container_name: argus-browser
+    restart: unless-stopped
+    mem_limit: 1536m
+    ports:
+      - "3000:3000" # Playwright Server WebSocket endpoint
+      - "6080:6080" # noVNC Live Interactive Peep-In (http://localhost:6080/vnc.html)
+    shm_size: '1gb'
+    environment:
+      - DISPLAY=:99
+

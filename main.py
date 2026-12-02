@@ -87,6 +87,15 @@ def main():
     logger.info("Initializing Argus AI Control Center...")
     orchestrator = ChiefOfStaff()
     graph = ArgusStateGraph(orchestrator)
+    graph.recover_interrupted_runs_on_boot()
+
+    # Start Mission Control Web Dashboard in background (http://localhost:8000)
+    try:
+        from src.gateway.web_server import start_dashboard_in_background
+        web_server = start_dashboard_in_background(chief_of_staff=orchestrator, port=8000)
+        logger.info("🌐 Mission Control Web Dashboard active on http://localhost:8000")
+    except Exception as e:
+        logger.warning(f"Could not start Mission Control Web Dashboard: {e}")
 
     # Check if Slack tokens are set and CLI mode is not forced
     has_slack_creds = bool(config.SLACK_BOT_TOKEN and config.SLACK_APP_TOKEN and not config.SLACK_BOT_TOKEN.startswith("xoxb-your"))
@@ -97,9 +106,8 @@ def main():
         run_interactive_cli(graph)
         return
 
-
     # Start Slack Socket Mode & Scheduler
-    slack_app = create_slack_app()
+    slack_app = create_slack_app(orchestrator)
     scheduler = SwarmScheduler(orchestrator, slack_app)
     scheduler.start()
 
