@@ -1,4 +1,4 @@
-# Argus: Autonomous Multi-Agent Control Center 👁️⚡️
+# Argus: Autonomous Multi-Agent Control Center
 
 <div align="center">
 
