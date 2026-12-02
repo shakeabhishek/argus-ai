@@ -526,13 +526,22 @@ class GoogleWorkspaceClient:
             "existing": already_present,
         }
 
-    def get_todays_calendar_events(self) -> List[Dict[str, Any]]:
-        """Retrieves today's calendar events in the user's local timezone (America/New_York)."""
+    def get_calendar_events_for_date(self, target_date: Any = None) -> List[Dict[str, Any]]:
+        """Retrieves calendar events for a specific local date (defaults to today in America/New_York)."""
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(getattr(config, "USER_TIMEZONE", "America/New_York"))
         now = datetime.now(tz)
-        start_of_day = now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        end_of_day = now.replace(hour=23, minute=59, second=59, microsecond=0).isoformat()
+        if target_date is None:
+            d = now.date()
+        elif isinstance(target_date, datetime):
+            d = target_date.astimezone(tz).date() if target_date.tzinfo else target_date.date()
+        else:
+            d = target_date
+
+        start_dt = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=tz)
+        end_dt = datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=tz)
+        start_of_day = start_dt.isoformat()
+        end_of_day = end_dt.isoformat()
 
         if self.is_authenticated:
             params = {
@@ -567,10 +576,14 @@ class GoogleWorkspaceClient:
             if events:
                 events.sort(key=lambda x: str(x.get("start") or ""))
                 return events
+            return []
 
-        # No real events fetched — return empty rather than polluting agenda with fake data
         logger.warning("Google Calendar API returned no events (auth may have expired). Returning empty agenda.")
         return []
+
+    def get_todays_calendar_events(self) -> List[Dict[str, Any]]:
+        """Retrieves today's calendar events in the user's local timezone (America/New_York)."""
+        return self.get_calendar_events_for_date(target_date=None)
 
     def get_upcoming_calendar_events(self, days_ahead: int = 7) -> List[Dict[str, Any]]:
         """Retrieves upcoming calendar events across primary and Argus calendars up to days_ahead."""

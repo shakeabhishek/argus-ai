@@ -58,17 +58,74 @@ Your objectives:
 
         return "\n".join(lines)
 
-    def get_agenda_response(self, include_visual_png: bool = False) -> Dict[str, Any]:
-        """Returns an interactive Day Timeline (`plan` + `layout` KPI strip) and optional high-DPI visual PNG."""
+    @staticmethod
+    def _resolve_requested_date(user_prompt: str):
+        """Resolves natural-language day references ('today', 'tomorrow', 'yesterday', weekday, 'Dec 5') to a local date."""
+        import re
+        from datetime import datetime, timedelta, date as date_cls
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("America/New_York")
+        today = datetime.now(tz).date()
+        t = (user_prompt or "").lower()
+
+        if "tomorrow" in t or "tmrw" in t or "tmr" in t:
+            return today + timedelta(days=1)
+        if "yesterday" in t:
+            return today - timedelta(days=1)
+        if "today" in t or "tonight" in t:
+            return today
+
+        # Explicit month + day (e.g. "Dec 5", "December 5")
+        months = {
+            "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+            "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+            "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+            "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+        }
+        m_md = re.search(r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})\b", t)
+        if m_md:
+            mon = months[m_md.group(1)]
+            day = int(m_md.group(2))
+            try:
+                cand = date_cls(today.year, mon, day)
+                if cand < today - timedelta(days=30):
+                    cand = date_cls(today.year + 1, mon, day)
+                return cand
+            except Exception:
+                pass
+
+        # Weekday names (e.g. "friday", "next monday", "on thursday")
+        weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+        for idx, wd in enumerate(weekdays):
+            if re.search(rf"\b{wd}\b", t):
+                delta = (idx - today.weekday()) % 7
+                if delta == 0 and "next" in t:
+                    delta = 7
+                return today + timedelta(days=delta)
+
+        return today
+
+    def get_agenda_response(self, target_date: Any = None, include_visual_png: bool = False) -> Dict[str, Any]:
+        """Returns an interactive Day Timeline (`plan` + `layout` KPI strip) for the target date and optional visual PNG."""
         from src.gateway.ui_cards import SlackCardBuilder
-        events = self.workspace.get_todays_calendar_events()
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("America/New_York")
+        d = target_date or datetime.now(tz).date()
+        events = (
+            self.workspace.get_calendar_events_for_date(d)
+            if hasattr(self.workspace, "get_calendar_events_for_date")
+            else self.workspace.get_todays_calendar_events()
+        )
         analysis = self.workspace.analyze_calendar_schedule(events)
-        payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis)
+        payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis, target_date=d)
         file_paths = []
         if include_visual_png:
             try:
                 from src.gateway.visual_widgets import render_agenda_timeline_png
-                png_path = render_agenda_timeline_png(events)
+                png_path = render_agenda_timeline_png(events, title=d.strftime("%A, %b %d"))
                 if png_path:
                     file_paths.append(str(png_path))
             except Exception as e:
@@ -80,6 +137,7 @@ Your objectives:
             "attachments": payload.get("attachments"),
             "file_paths": file_paths or None,
             "events": events,
+            "target_date": str(d),
         }
 
     def format_inbox_briefing(self) -> str:
@@ -623,14 +681,17 @@ Your objectives:
             "visual timeline", "timeline graphic", "calendar graphic", "calendar image", "timeline image", "draw timeline"
         ])
         is_explicit_agenda_request = is_visual_timeline or any(phrase in p_lower for phrase in [
-            "calendar agenda", "today's agenda", "todays agenda", "show agenda", "show my calendar",
-            "schedule briefing", "my agenda", "daily agenda", "agenda today", "agenda for today",
-            "schedule today", "schedule for today", "what's on my calendar", "whats on my calendar",
-            "day timeline", "today's timeline", "my timeline",
+            "calendar agenda", "today's agenda", "todays agenda", "tomorrow's agenda", "tomorrows agenda",
+            "show agenda", "show my calendar", "schedule briefing", "my agenda", "daily agenda",
+            "agenda today", "agenda for today", "agenda tomorrow", "agenda for tomorrow",
+            "schedule today", "schedule for today", "schedule tomorrow", "schedule for tomorrow",
+            "what's on my calendar", "whats on my calendar", "day timeline", "today's timeline",
+            "tomorrow's timeline", "my timeline", "agenda on ", "schedule on ",
         ])
         if is_explicit_agenda_request:
-            self.report_status(context, "Building interactive day timeline...")
-            return self.get_agenda_response(include_visual_png=is_visual_timeline)
+            req_date = self._resolve_requested_date(user_prompt)
+            self.report_status(context, f"Building timeline for {req_date.strftime('%b %d')}...")
+            return self.get_agenda_response(target_date=req_date, include_visual_png=is_visual_timeline)
 
         # Case 1: Conversational Q&A about calendar events, schedule, provenance, or emails
         # (e.g. "what is the coffee with Sarah event?", "why did you schedule it?", "where is it from?", "who is Sarah?", "when is my meeting?")
@@ -659,8 +720,9 @@ Your objectives:
 
         # Case 3: Explicit schedule briefing / agenda overview
         if any(w in p_lower for w in ["agenda", "schedule", "calendar", "meetings", "free time", "conflicts", "overview"]):
-            self.report_status(context, "Building schedule table...")
-            return self.get_agenda_response()
+            req_date = self._resolve_requested_date(user_prompt)
+            self.report_status(context, f"Building timeline for {req_date.strftime('%b %d')}...")
+            return self.get_agenda_response(target_date=req_date)
 
         # Case 4: Draft reply
         if any(w in p_lower for w in ["reply", "respond", "draft email"]):

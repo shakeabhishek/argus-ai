@@ -424,10 +424,21 @@ class SlackCardBuilder:
         agenda_items: List[Dict[str, Any]],
         conflicts_data: Optional[Dict[str, Any]] = None,
         title: Optional[str] = None,
+        target_date: Any = None,
     ) -> Dict[str, Any]:
         """Builds the Interactive Day Timeline Agenda widget (`layout` KPI strip + `plan` Timeline + quick-join)."""
         tz = ZoneInfo("America/New_York")
-        current_date_str = datetime.now(tz).strftime("%A, %b %d")
+        now_local = datetime.now(tz)
+        if target_date is None:
+            d_obj = now_local.date()
+        elif isinstance(target_date, datetime):
+            d_obj = target_date.date()
+        else:
+            d_obj = target_date
+
+        current_date_str = d_obj.strftime("%A, %b %d")
+        is_today = d_obj == now_local.date()
+        due_kpi_lbl = "Due Today" if is_today else f"Due {d_obj.strftime('%b %d')}"
         hdr = title or f"Agenda — {current_date_str}"
 
         enriched = cls._enrich_events(agenda_items)
@@ -440,7 +451,7 @@ class SlackCardBuilder:
                 hdr,
                 [
                     ("Sessions", str(len(meetings))),
-                    ("Due Today", str(len(reminders))),
+                    (due_kpi_lbl, str(len(reminders))),
                     ("Conflicts", "None" if not conf_rows else str(len(conf_rows))),
                 ],
             ),
@@ -451,7 +462,7 @@ class SlackCardBuilder:
         else:
             top_blocks.append({
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": "Clear schedule today."},
+                "text": {"type": "mrkdwn", "text": f"Clear schedule for {current_date_str}."},
             })
 
         # Quick-join video buttons for meetings with Zoom/Meet links
