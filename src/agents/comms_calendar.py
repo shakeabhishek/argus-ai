@@ -58,17 +58,27 @@ Your objectives:
 
         return "\n".join(lines)
 
-    def get_agenda_response(self) -> Dict[str, Any]:
-        """Returns a structured minimalist native-table Slack payload for today's schedule."""
+    def get_agenda_response(self, include_visual_png: bool = False) -> Dict[str, Any]:
+        """Returns an interactive Day Timeline (`plan` + `layout` KPI strip) and optional high-DPI visual PNG."""
         from src.gateway.ui_cards import SlackCardBuilder
         events = self.workspace.get_todays_calendar_events()
         analysis = self.workspace.analyze_calendar_schedule(events)
         payload = SlackCardBuilder.build_agenda_payload(events, conflicts_data=analysis)
+        file_paths = []
+        if include_visual_png:
+            try:
+                from src.gateway.visual_widgets import render_agenda_timeline_png
+                png_path = render_agenda_timeline_png(events)
+                if png_path:
+                    file_paths.append(str(png_path))
+            except Exception as e:
+                logger.debug(f"Visual timeline PNG render skipped: {e}")
         return {
             "agent": self.name,
             "text": payload["text"],
             "blocks": payload.get("blocks"),
             "attachments": payload.get("attachments"),
+            "file_paths": file_paths or None,
             "events": events,
         }
 
@@ -608,15 +618,19 @@ Your objectives:
                 return self.mark_email_as_read(found_id)
             return self.mark_processed_emails_as_read()
 
-        # Check for explicit full schedule / agenda requests first (e.g. "what's on my agenda today?")
-        is_explicit_agenda_request = any(phrase in p_lower for phrase in [
+        # Check for explicit full schedule / agenda / timeline requests first
+        is_visual_timeline = any(phrase in p_lower for phrase in [
+            "visual timeline", "timeline graphic", "calendar graphic", "calendar image", "timeline image", "draw timeline"
+        ])
+        is_explicit_agenda_request = is_visual_timeline or any(phrase in p_lower for phrase in [
             "calendar agenda", "today's agenda", "todays agenda", "show agenda", "show my calendar",
             "schedule briefing", "my agenda", "daily agenda", "agenda today", "agenda for today",
             "schedule today", "schedule for today", "what's on my calendar", "whats on my calendar",
+            "day timeline", "today's timeline", "my timeline",
         ])
         if is_explicit_agenda_request:
-            self.report_status(context, "Building schedule table...")
-            return self.get_agenda_response()
+            self.report_status(context, "Building interactive day timeline...")
+            return self.get_agenda_response(include_visual_png=is_visual_timeline)
 
         # Case 1: Conversational Q&A about calendar events, schedule, provenance, or emails
         # (e.g. "what is the coffee with Sarah event?", "why did you schedule it?", "where is it from?", "who is Sarah?", "when is my meeting?")

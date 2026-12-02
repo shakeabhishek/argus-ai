@@ -239,15 +239,28 @@ Operational Rules & Learnings:
                 f"Make it punchy, authoritative, zero fluff, ready to publish."
             )
             li_text = self.linkedin_agent.generate_response(li_prompt, ctx)
+            from src.gateway.ui_cards import SlackCardBuilder
             combined = (
-                f"🔗 *Multi-Agent Workflow Complete (`AIRadar → ProjectMentor → LinkedInContent`)*\n\n"
-                f"*1. Research Signal (AIRadar)*\n{radar_text[:900]}\n\n"
-                f"*2. Systems Engineering Tie-In (ProjectMentor)*\n{mentor_text[:1000]}\n\n"
-                f"*3. Ready-to-Publish LinkedIn Draft (LinkedInContent)*\n{li_text}"
+                f"### 1. Research Signal (AIRadar)\n{radar_text[:900]}\n\n"
+                f"### 2. Systems Engineering Tie-In (ProjectMentor)\n{mentor_text[:1000]}\n\n"
+                f"### 3. Ready-to-Publish LinkedIn Draft (LinkedInContent)\n{li_text}"
+            )
+            chain_payload = SlackCardBuilder.build_chain_plan_payload(
+                title="Multi-Agent Workflow — Research to LinkedIn",
+                steps=[
+                    {"title": "AIRadar · Scan top inference papers", "status": "complete", "detail": "Extracted recent arXiv & GitHub breakthroughs"},
+                    {"title": "ProjectMentor · Link to systems portfolio", "status": "complete", "detail": "Mapped Triton / LLM inference benchmark angles"},
+                    {"title": "LinkedInContent · Draft technical post", "status": "complete", "detail": "Synthesized publish-ready narrative"},
+                ],
+                body_markdown=combined,
+                color=SlackCardBuilder.COLOR_ACCENT,
+                trace_id=ctx.get("_last_trace_id"),
             )
             return {
                 "agent": "ArgusChain(Radar→Mentor→LinkedIn)",
                 "text": combined,
+                "blocks": chain_payload.get("blocks"),
+                "attachments": chain_payload.get("attachments"),
                 "trace_id": ctx.get("_last_trace_id"),
             }
 
@@ -270,16 +283,30 @@ Operational Rules & Learnings:
             ) or "• No overdue recruiting follow-ups."
 
             synth_prompt = (
-                f"Synthesize a crisp, executive *Tomorrow Prep Plan* for Abhishek from these three specialist reports:\n\n"
+                f"Synthesize a crisp, executive Tomorrow Prep Plan for Abhishek from these three specialist reports:\n\n"
                 f"--- ACADEMIC DEADLINES (TOMORROW) ---\n{acad_tom}\n\n"
                 f"--- CALENDAR & SCHEDULE ---\n{cal_text[:1400]}\n\n"
                 f"--- CAREER FOLLOW-UPS ---\n{fu_lines}\n\n"
-                f"Output an organized battle plan with: *1. Top 3 Priorities*, *2. Academic Deliverables*, *3. Schedule & Focus Blocks*, and *4. Recruiting Actions*."
+                f"Output an organized battle plan with: ### Top 3 Priorities, ### Academic Deliverables, ### Schedule & Focus Blocks, and ### Recruiting Actions."
             )
             brief = self.generate_response(synth_prompt, ctx)
+            from src.gateway.ui_cards import SlackCardBuilder
+            chain_payload = SlackCardBuilder.build_chain_plan_payload(
+                title="Tomorrow Executive Prep — 3 Specialists",
+                steps=[
+                    {"title": "AcademicAgent · Tomorrow's deliverables", "status": "complete", "detail": "Checked CourseWorks deadlines & readings"},
+                    {"title": "CommsCalendarAgent · Schedule & conflicts", "status": "complete", "detail": "Reviewed Google Calendar & focus gaps"},
+                    {"title": "CareerOutreachAgent · Pipeline follow-ups", "status": "complete", "detail": f"{len(followups)} pending follow-up(s) checked"},
+                ],
+                body_markdown=brief,
+                color=SlackCardBuilder.COLOR_PRIMARY,
+                trace_id=ctx.get("_last_trace_id"),
+            )
             return {
                 "agent": "ArgusChain(Academic+Comms+Career)",
-                "text": f"🌅 *Unified Tomorrow Executive Brief*\n\n{brief}",
+                "text": brief,
+                "blocks": chain_payload.get("blocks"),
+                "attachments": chain_payload.get("attachments"),
                 "trace_id": ctx.get("_last_trace_id"),
             }
 

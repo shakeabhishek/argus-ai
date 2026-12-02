@@ -1260,6 +1260,29 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             except Exception as e:
                 logger.error(f"Error handling cal_skip_study_block: {e}")
 
+        @app.action("argus_feedback")
+        def handle_argus_feedback_native(ack, body, client):
+            """Handles Slack's native `context_actions` `feedback_buttons` clicks (`up:<trace_id>` / `down:<trace_id>`)."""
+            ack()
+            try:
+                from src.services.observability import telemetry
+                raw_val = (body.get("actions") or [{}])[0].get("value", "")
+                is_pos = raw_val.startswith("up:")
+                trace_id = raw_val.split(":", 1)[1] if ":" in raw_val else raw_val
+                user_id = body.get("user", {}).get("id", "")
+                ch_id = (body.get("channel") or {}).get("id", "")
+                telemetry.record_feedback(
+                    trace_id=trace_id,
+                    score=1.0 if is_pos else 0.0,
+                    user_id=user_id,
+                    channel=ch_id,
+                )
+                if ch_id and user_id:
+                    msg = "Feedback recorded (Helpful)." if is_pos else "Feedback recorded (Needs Work) — logged for telemetry review."
+                    client.chat_postEphemeral(channel=ch_id, user=user_id, text=msg)
+            except Exception as e:
+                logger.debug(f"Native feedback error: {e}")
+
         @app.action("argus_feedback_up")
         def handle_argus_feedback_up(ack, body, client):
             ack()
@@ -1270,7 +1293,7 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 ch_id = (body.get("channel") or {}).get("id", "")
                 telemetry.record_feedback(trace_id=trace_id, score=1.0, user_id=user_id, channel=ch_id)
                 if ch_id and user_id:
-                    client.chat_postEphemeral(channel=ch_id, user=user_id, text="👍 Thanks! Positive feedback logged to Argus Telemetry / Langfuse.")
+                    client.chat_postEphemeral(channel=ch_id, user=user_id, text="Feedback recorded (Helpful).")
             except Exception as e:
                 logger.debug(f"Feedback up error: {e}")
 
@@ -1284,7 +1307,7 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 ch_id = (body.get("channel") or {}).get("id", "")
                 telemetry.record_feedback(trace_id=trace_id, score=0.0, user_id=user_id, channel=ch_id)
                 if ch_id and user_id:
-                    client.chat_postEphemeral(channel=ch_id, user=user_id, text="👎 Logged to Argus Telemetry / Langfuse so we can inspect retrieval quality.")
+                    client.chat_postEphemeral(channel=ch_id, user=user_id, text="Feedback recorded (Needs Work) — logged for telemetry review.")
             except Exception as e:
                 logger.debug(f"Feedback down error: {e}")
 
@@ -1293,12 +1316,9 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             ack()
             try:
                 user_id = body.get("user", {}).get("id")
-                briefing = orchestrator.generate_full_morning_briefing()
+                res = orchestrator.comms_agent.get_agenda_response()
                 if user_id:
-                    client.chat_postMessage(
-                        channel=user_id,
-                        text=SlackFormatter.format_for_slack(f"*Morning Briefing:*\n\n{briefing.get('radar')}")
-                    )
+                    SlackCardBuilder.post_payload(client, user_id, res)
             except Exception as e:
                 logger.error(f"Error handling home briefing action: {e}")
 
@@ -1309,10 +1329,9 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 user_id = body.get("user", {}).get("id")
                 res = orchestrator.academic_agent.execute("check deadlines")
                 if user_id:
-                    client.chat_postMessage(
-                        channel=user_id,
-                        text=SlackFormatter.format_for_slack(res.get("text", "No deadlines found."))
-                    )
+                    SlackCardBuilder.post_payload(client, user_id, res)
+            except Exception as e:
+                logger.error(f"Error handling home courseworks action: {e}")
             except Exception as e:
                 logger.error(f"Error handling home courseworks action: {e}")
 
