@@ -28,6 +28,7 @@ class BaseAgent(ABC):
                 self._client = genai.Client(
                     api_key=config.GEMINI_API_KEY,
                     http_options=types.HttpOptions(
+                        api_version="v1beta",
                         timeout=18000,
                         retry_options=types.HttpRetryOptions(attempts=1),
                     ),
