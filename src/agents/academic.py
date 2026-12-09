@@ -280,14 +280,6 @@ Your objectives:
                         continue
                     exam_candidates.append(fname)
             if exam_candidates:
-                # Announcements first, newest first: a later post ("exam tomorrow", room changes) supersedes an
-                # earlier one, so pinning the oldest "Final exam" post hid the actual date.
-                dated = sorted(
-                    (ec for ec in exam_candidates if re.match(r"announcement_\d{4}-\d{2}-\d{2}_", ec, re.IGNORECASE)),
-                    reverse=True,
-                )
-                if dated:
-                    return dated[0]
                 for ec in exam_candidates:
                     if "final_exam" in ec.lower():
                         return ec
@@ -435,6 +427,12 @@ Your objectives:
 
         target_course = self._resolve_target_course(user_prompt, context)
         target_doc = self._resolve_target_document(user_prompt, context, target_course=target_course)
+        # Pin a document only when the user (or the thread) names it. An inferred guess, e.g. "the file with
+        # 'exam' in its name", gets a large ranking bonus and crowds out newer material on the same topic.
+        named_in = f"{user_prompt}\n{(context or {}).get('thread_context') or ''}".lower()
+        if target_doc and Path(target_doc).stem.lower().replace("_", " ") not in named_in.replace("_", " ") \
+                and target_doc.lower() not in named_in:
+            target_doc = None
         p_low = user_prompt.lower()
         is_schedule_or_due_query = any(
             w in p_low for w in ["due", "deadline", "when", "schedule", "next", "upcoming", "exam", "homework", "assignment", "hw", "date"]
@@ -483,6 +481,7 @@ Your objectives:
             limit=6,
             target_filename=target_doc,
             target_course=target_course,
+            prefer_recent=is_schedule_or_due_query,
         )
 
         # If asking about deadlines/schedule for a course and syllabus_overview.md exists, ensure its substantive schedule chunks are included
@@ -556,6 +555,7 @@ Your objectives:
             f"IMPORTANT CONTEXT: {' | '.join(focus_parts)}.\n"
             f"Stay strictly within the context of the requested course. Do NOT cite or drift into unrelated courses. "
             f"When answering questions about 'next' or 'upcoming' assignments/exams, compare the schedule dates against Today's Date ({today_str}).\n"
+            f"Sources carry their post dates. When sources disagree or one updates another, the most recently posted one is current.\n"
         )
 
         thread_history_str = ""
@@ -603,15 +603,15 @@ Your objectives:
 
     @staticmethod
     def _dated_preamble(r: Dict[str, Any]) -> str:
-        """For announcements: when it was posted, so 'tomorrow' / 'next week' in it resolve from that day, not today."""
-        m = re.match(r"(?:announcement|discussion)_(\d{4}-\d{2}-\d{2})_", str(r.get("filename") or ""), re.IGNORECASE)
-        if not m:
+        """For dated material (announcements, discussions): when it was posted, so 'tomorrow' / 'next week' in it resolve from that day, not today."""
+        from datetime import datetime, timedelta
+
+        from src.services.academic_ingestor import AcademicIngestor
+
+        posted = AcademicIngestor.document_date(str(r.get("filename") or ""))
+        if not posted:
             return ""
-        from datetime import datetime
-
-        from datetime import timedelta
-
-        d = datetime.strptime(m.group(1), "%Y-%m-%d")
+        d = datetime(posted.year, posted.month, posted.day)
         fmt = lambda x: f"{x:%A}, {x:%B} {x.day}, {x.year}"
         nxt = d + timedelta(days=7 - d.weekday())  # Monday of the following week
         return (f"[Posted {fmt(d)}. In this post: 'today' = {fmt(d)}; 'tomorrow' = {fmt(d + timedelta(days=1))}; "

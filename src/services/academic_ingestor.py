@@ -2,8 +2,10 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import re
+from datetime import datetime
 
 from src.services import document_extractors
 from pathlib import Path
@@ -499,6 +501,17 @@ class AcademicIngestor:
 
         return min(1.0, bonus)
 
+    @staticmethod
+    def document_date(filename: str):
+        """Post date carried in an exported file's name (announcement_2026-12-08_..., discussion_..., page_...)."""
+        m = re.search(r"(?:^|_)(\d{4}-\d{2}-\d{2})(?:_|$)", filename or "")
+        if not m:
+            return None
+        try:
+            return datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
     def search_academic(
         self,
         query: str,
@@ -506,8 +519,12 @@ class AcademicIngestor:
         candidate_pool: int = 16,
         target_filename: Optional[str] = None,
         target_course: Optional[str] = None,
+        prefer_recent: bool = False,
     ) -> List[Dict[str, Any]]:
         """Two-stage hybrid retrieval & reranker pipeline across academic course materials.
+
+        prefer_recent (date/schedule questions) adds a recency signal for dated material, so a newer post
+        ("exam is tomorrow", "room changed") outranks an older one on the same topic in any course.
         
         Stage 1: Candidate Expansion via dense semantic vector search (top-16 candidates).
                  If target_filename or target_course is specified, explicitly expands candidates.
@@ -697,6 +714,11 @@ class AcademicIngestor:
                     target_bonus -= 1.8
 
             rerank_score = (0.50 * dense_score) + (0.35 * lexical_score) + (0.15 * metadata_score) + target_bonus
+            doc_date = self.document_date(filename)
+            if prefer_recent and doc_date:
+                age_days = (datetime.now().date() - doc_date).days
+                # Newest dated material scores highest; posts 3+ weeks old get almost nothing.
+                rerank_score += 0.3 * math.exp(-max(age_days, 0) / 10.0)
 
             citation = f"[{course} | {filename} | {page}]"
             scored_candidates.append({
@@ -713,6 +735,7 @@ class AcademicIngestor:
                 "lexical_score": round(lexical_score, 4),
                 "metadata_score": round(metadata_score, 4),
                 "target_bonus": round(target_bonus, 4),
+                "doc_date": doc_date.isoformat() if doc_date else "",
             })
 
         # Sort descending by rerank score
