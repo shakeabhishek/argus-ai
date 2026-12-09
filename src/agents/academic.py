@@ -1032,10 +1032,12 @@ Your objectives:
 
     @staticmethod
     def _solve_summary(target_doc: Optional[str], solution_text: str, links_line: str, has_docx: bool) -> str:
-        """Short thread reply for a solve: what was solved, where the full solution is, and the final answers."""
+        """Short thread reply for a solve. With a Word document the solution lives only there: the thread gets a
+        note and the file. Only when no document could be written do the final answers go in the message."""
         head = f"*Solved:* `{target_doc or 'Assignment'}`\n"
-        head += ("The full worked solution, with the working and sources, is in the Word document.\n" if has_docx
-                 else "The full worked solution, with the working and sources, is in the files below.\n")
+        if has_docx:
+            return head + "The worked solution, with the working and sources, is in the Word document.\n" + links_line
+        head += "The Word document couldn't be written; the solution is in the files below.\n"
         body = re.split(r"\n\*(?:Sources|Retrieved, not cited in the answer)\*\n", solution_text)[0]
         m = re.search(r"^\W*(?:#+\s*)?\**\s*Final Answers?\b.*$", body, re.IGNORECASE | re.MULTILINE)
         answers = body[m.end():] if m else ""
