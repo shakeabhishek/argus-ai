@@ -1,9 +1,24 @@
 import os
-from datetime import datetime, timedelta
+import threading
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 import openpyxl
 from openpyxl.styles import Alignment, Font, PatternFill
+
+
+# One lock for every tracker instance in the process: Slack handlers, the scheduler and
+# the dashboard all read-modify-write the same workbook.
+_TRACKER_LOCK = threading.RLock()
+
+
+def _as_iso_date(value) -> str:
+    """Normalise a follow-up cell (str, date or datetime after a manual Excel edit) to YYYY-MM-DD."""
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value or "")[:10]
 
 
 class ExcelCareerTracker:
@@ -38,6 +53,32 @@ class ExcelCareerTracker:
         self.file_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.file_path.exists():
             self._initialize_workbook()
+
+    META_SHEET = "Meta"
+
+    def _save(self, wb) -> None:
+        tmp = self.file_path.with_name(f".{self.file_path.name}.tmp")
+        wb.save(tmp)
+        os.replace(tmp, self.file_path)
+
+    def _allocate_id(self, wb) -> int:
+        """Next ID = 1 + max(ids in sheet, highest id ever issued). IDs are referenced by Slack
+        buttons, so they must never be reused after rows are deleted."""
+        ws = wb["Outreach Tracker"]
+        max_seen = 0
+        for row in range(2, ws.max_row + 1):
+            v = ws.cell(row=row, column=1).value
+            if isinstance(v, int):
+                max_seen = max(max_seen, v)
+        if self.META_SHEET not in wb.sheetnames:
+            meta = wb.create_sheet(self.META_SHEET)
+            meta.sheet_state = "hidden"
+            meta["A1"] = "last_issued_id"
+            meta["B1"] = 0
+        meta = wb[self.META_SHEET]
+        next_id = max(max_seen, int(meta["B1"].value or 0)) + 1
+        meta["B1"] = next_id
+        return next_id
 
     def _initialize_workbook(self):
         wb = openpyxl.Workbook()
@@ -77,7 +118,7 @@ class ExcelCareerTracker:
         for col_letter, width in col_widths.items():
             ws.column_dimensions[col_letter].width = width
 
-        wb.save(self.file_path)
+        self._save(wb)
 
     def add_outreach(
         self,
@@ -89,10 +130,14 @@ class ExcelCareerTracker:
         draft_message: str = "",
         notes: str = "",
     ) -> int:
+        with _TRACKER_LOCK:
+            return self._add_outreach_locked(name, company, role, email, linkedin_url, draft_message, notes)
+
+    def _add_outreach_locked(self, name, company, role, email, linkedin_url, draft_message, notes) -> int:
         wb = openpyxl.load_workbook(self.file_path)
         ws = wb["Outreach Tracker"]
 
-        next_id = ws.max_row  # row 1 is header, so row 2 is ID 1
+        next_id = self._allocate_id(wb)
         now_str = datetime.now().strftime("%Y-%m-%d")
 
         row = [
@@ -111,7 +156,7 @@ class ExcelCareerTracker:
             notes,
         ]
         ws.append(row)
-        wb.save(self.file_path)
+        self._save(wb)
         return next_id
 
     def update_status(
@@ -120,7 +165,14 @@ class ExcelCareerTracker:
         status: str,
         date_sent: Optional[str] = None,
         notes: Optional[str] = None,
+        only_from: Optional[Iterable[str]] = None,
     ) -> bool:
+        """Set a row's status. With `only_from`, the change applies only if the current status
+        is one of those (so a second click, or Skip after Approve, is a no-op returning False)."""
+        with _TRACKER_LOCK:
+            return self._update_status_locked(outreach_id, status, date_sent, notes, only_from)
+
+    def _update_status_locked(self, outreach_id, status, date_sent, notes, only_from) -> bool:
         wb = openpyxl.load_workbook(self.file_path)
         ws = wb["Outreach Tracker"]
 
@@ -131,6 +183,8 @@ class ExcelCareerTracker:
                 break
 
         if not target_row:
+            return False
+        if only_from is not None and ws.cell(row=target_row, column=7).value not in set(only_from):
             return False
 
         ws.cell(row=target_row, column=7, value=status)
@@ -146,7 +200,7 @@ class ExcelCareerTracker:
             updated_notes = f"{current_notes}; {notes}".strip("; ")
             ws.cell(row=target_row, column=13, value=updated_notes)
 
-        wb.save(self.file_path)
+        self._save(wb)
         return True
 
     def get_outreach_by_id(self, outreach_id: int) -> Optional[Dict]:
@@ -170,7 +224,7 @@ class ExcelCareerTracker:
             followup_due = ws.cell(row=row, column=11).value
             replied = ws.cell(row=row, column=12).value
 
-            if status == self.STATUS_SENT and replied != "Yes" and followup_due and followup_due <= today:
+            if status == self.STATUS_SENT and replied != "Yes" and followup_due and _as_iso_date(followup_due) <= today:
                 values = [ws.cell(row=row, column=col).value for col in range(1, len(self.COLUMNS) + 1)]
                 followups.append(dict(zip(self.COLUMNS, values)))
         return followups
@@ -198,7 +252,7 @@ class ExcelCareerTracker:
                 stats["draft"] += 1
             elif status == self.STATUS_SENT:
                 stats["sent"] += 1
-                if followup_due and followup_due <= today and replied != "Yes":
+                if followup_due and _as_iso_date(followup_due) <= today and replied != "Yes":
                     stats["followup_due"] += 1
             if replied == "Yes":
                 stats["replied"] += 1

@@ -30,7 +30,7 @@ Rules:
         }
 
     def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        response_text = self.generate_response(user_prompt, context)
+        response_text = self.generate_uncited(user_prompt, context)  # a post draft: no private-source footer
         return {
             "agent": self.name,
             "text": response_text,

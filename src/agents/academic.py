@@ -187,7 +187,11 @@ Your objectives:
         crawl_result = self.courseworks.sync_course_materials()
         ingest_result = self.ingestor.scan_and_ingest()
 
-        summary_text = (
+        crawl_warning = ""
+        if crawl_result.get("status") == "error":
+            crawl_warning = f"*CourseWorks crawl failed:* {crawl_result.get('error')}\nRe-indexed local files only.\n\n"
+
+        summary_text = crawl_warning + (
             f"🔄 *CourseWorks Materials Sync & RAG Ingestion Complete*\n\n"
             f"• *Courses Synced:* {crawl_result.get('courses_count', 0)}\n"
             f"• *Files Downloaded:* {crawl_result.get('files_synced', 0)}\n"
@@ -392,8 +396,6 @@ Your objectives:
             (["financial planning", "fp&a", "fpa", "baldenius", "overhead", "oh rate", "cost allocation", "normal costing"], "EMBA Financial Planning   Analysis  Tim Baldenius  FA2026"),
             (["corporate innovator", "napoleon", "duggan"], "Corporate Innovator  formerly Napoleon s Glance   William Duggan  FA2026"),
             (["4701", "artificial intelligence", "ai class", "ai course", "ai assignment", "ai homework", "ai exam", "the ai ", "ansaf", "gofai", "expectiminimax"], "COMSW 4701: 001 2026 3 - ARTIFICIAL INTELLIGENCE"),
-            (["4118", "operating systems"], "COMS 4118: Operating Systems"),
-            (["6998", "high performance ml"], "COMS 6998: High Performance ML"),
             (["foundations of ai", "business analytics ii"], "Business Analytics II  Foundations of AI  Daniel Guetta  FA2026"),
             (["business analytics iii", "business analytics 3", "daniel guetta", "guetta", "modern ai", "deep learning"], "Business Analytics III  Modern AI  Deep Learning  and Generative AI  Daniel Guetta  FA2026"),
             (["4000", "prof development", "leadership"], "ENGIE 4000: 016 2025 3 - PROF DEVELOPMENT LEADERSHIP"),
@@ -500,8 +502,9 @@ Your objectives:
                     seen_keys.add(sr_key)
             results = results[:8]
 
-        # If no documents are in Qdrant yet, auto-seed/sync so RAG works out of the box
-        if not results:
+        # Only when the index holds NO course material at all (first run) is it worth syncing
+        # inside the request. An empty result for a real query, or Qdrant being down, is not.
+        if not results and self.vector_store.count(domain="academic") == 0:
             self.report_status(context, "Syncing & indexing CourseWorks materials into Qdrant...")
             self.sync_courseworks_materials()
             results = self.ingestor.search_academic(
@@ -534,7 +537,6 @@ Your objectives:
         if context is not None:
             context["_custom_gen_status_sent"] = True
 
-        grounded_context = self.ingestor.format_grounded_context(results)
         citations = [r["citation"] for r in results]
 
         today_str = datetime.now(ZoneInfo("America/New_York")).strftime("%A, %B %d, %Y")
@@ -562,9 +564,8 @@ Your objectives:
             f"{thread_history_str}"
             f"{attached_file_str}\n"
             f"{doc_focus_str}"
-            f"Use the following grounded CourseWorks materials to provide a comprehensive, cited answer:\n"
-            f"{grounded_context}\n\n"
-            f"Please cite the exact source slide/page in your answer."
+            f"Answer from the numbered SOURCES (the user's CourseWorks materials) provided above, "
+            f"citing each claim with its source number, e.g. [1]. If they don't answer the question, say so."
         )
 
         # Preserve any user-uploaded Slack screenshots ahead of slide images
@@ -576,6 +577,7 @@ Your objectives:
                     
         context = context or {}
         context["_grounded_results"] = results
+        self._ground(context, results)  # course material first ([1..k]), then ambient Slack sources
         if image_paths:
             context["image_paths"] = image_paths
 
@@ -591,6 +593,32 @@ Your objectives:
             "results_count": len(results),
             "trace_id": context.get("_last_trace_id"),
         }
+
+    @staticmethod
+    def _course_sources(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [
+            {
+                "label": " · ".join(" ".join(str(x).split()) for x in (r.get("course"), r.get("filename"), r.get("page")) if x),
+                "text": r.get("text", ""),
+                "kind": "course",
+            }
+            for r in results
+        ]
+
+    def _ground(self, context: Dict[str, Any], results: List[Dict[str, Any]]) -> str:
+        """Register retrieved chunks as numbered, citable sources on `context` (course material
+        first, then ambient Slack sources) and return the prompt phrase that points at them."""
+        context["_sources"] = self._course_sources(results) + [
+            s for s in (context.get("_sources") or []) if s.get("kind") != "course"
+        ]
+        return "the numbered SOURCES provided above (cite them as [n])"
+
+    def llm_unavailable_extra(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> str:
+        """When no model answered, the retrieved course excerpts are still real and citable."""
+        results = (context or {}).get("_grounded_results") or []
+        if not results:
+            return ""
+        return "Closest course excerpts I retrieved (raw, not an answer):\n\n" + self._generate_grounded_mock_response(user_prompt, results)
 
     def _generate_grounded_mock_response(self, query: str, results: List[Dict[str, Any]]) -> str:
         """Produces a rich grounded answer using retrieved chunks when LLM endpoints are temporarily unavailable."""
@@ -745,7 +773,8 @@ Your objectives:
                 "text": "📚 No matching course slides found in Qdrant to build a cheat sheet. Specify the course name (e.g., `COMS 4701` or `FP&A`).",
             }
 
-        grounded_context = self.ingestor.format_grounded_context(results)
+        context = context if context is not None else {}
+        grounded_context = self._ground(context, results)
         self.report_status(context, "Synthesizing exam cheat sheet & PDF...")
         if context is not None:
             context["_custom_gen_status_sent"] = True
@@ -754,13 +783,13 @@ Your objectives:
         prompt = (
             f"User Request: {user_prompt}\n"
             f"Course: {target_course or 'Specified Course'}\n\n"
-            f"Build an ultra-high-yield, exam-ready *Cheat Sheet* strictly grounded in these CourseWorks materials:\n"
-            f"{grounded_context}\n\n"
+            f"Build an ultra-high-yield, exam-ready *Cheat Sheet* strictly grounded in {grounded_context}.\n\n"
             f"Structure the cheat sheet with:\n"
             f"1. *Core Concepts & Definitions* (concise, high-density bullets)\n"
             f"2. *Key Formulas & Equations* (use ```latex blocks for standalone equations and backticks for inline)\n"
             f"3. *Comparison Table / Decision Matrix* (Markdown pipe table comparing methods/models)\n"
-            f"4. *Common Exam Traps & Edge Cases* (with exact `[Course | File | Slide]` citations)\n"
+            f"4. *Common Exam Traps & Edge Cases*\n"
+            f"Cite the source number [n] for every concept, formula and trap.\n"
         )
         sheet_text = self.generate_response(prompt, context=context)
 
@@ -796,7 +825,8 @@ Your objectives:
                 "text": "📚 No matching course materials found in Qdrant to generate a quiz. Mention a course (e.g., `AI`, `FP&A`, `Leader's Voice`).",
             }
 
-        grounded_context = self.ingestor.format_grounded_context(results)
+        context = context if context is not None else {}
+        grounded_context = self._ground(context, results)
         self.report_status(context, "Generating practice quiz & Anki deck...")
         if context is not None:
             context["_custom_gen_status_sent"] = True
@@ -805,7 +835,7 @@ Your objectives:
         prompt = (
             f"User Request: {user_prompt}\n"
             f"Course: {target_course or 'Specified Course'}\n\n"
-            f"Using ONLY these grounded CourseWorks materials:\n{grounded_context}\n\n"
+            f"Using ONLY {grounded_context}:\n\n"
             f"Generate:\n"
             f"1. *5 Exam-Style Practice Questions* (mix of conceptual, edge-case, and quantitative questions) with citations.\n"
             f"2. *Answer Key & Socratic Explanations* (at the bottom so the student can self-test first).\n"
@@ -865,15 +895,15 @@ Your objectives:
                 "text": f"📖 *Pre-Class Prep — {course_name}*\nNo indexed readings found yet for `{session_title or course_name}`.",
             }
 
-        grounded_context = self.ingestor.format_grounded_context(results)
-        if context is not None:
-            context["_grounded_results"] = results
-            context["_custom_gen_status_sent"] = True
+        context = context if context is not None else {}
+        grounded_context = self._ground(context, results)
+        context["_grounded_results"] = results
+        context["_custom_gen_status_sent"] = True
 
         prompt = (
             f"Create a crisp, 3-minute *Pre-Class Prep Brief* for *{target_course}* "
             f"(Session: `{session_title or 'Upcoming Class'}`).\n\n"
-            f"Grounded CourseWorks Materials:\n{grounded_context}\n\n"
+            f"Ground every point in {grounded_context}.\n\n"
             f"Include:\n"
             f"• *1. Core Reading / Case Takeaways* (3–4 high-signal bullets with citations)\n"
             f"• *2. Key Frameworks & Quantitative Metrics* to have at your fingertips\n"
@@ -973,9 +1003,9 @@ Your objectives:
                 merged.append(sc)
                 seen.add(k)
 
-        grounded_context = self.ingestor.format_grounded_context(merged[:14])
         self.report_status(context, "Solving assignment & building PDF/MD...")
         ctx = dict(context or {})
+        grounded_context = self._ground(ctx, merged[:14])
         ctx["_custom_gen_status_sent"] = True
         ctx["_grounded_results"] = merged[:14]
 
@@ -984,11 +1014,11 @@ Your objectives:
             f"Course: {target_course or 'Coursework'}\n"
             f"Target Assignment: {target_doc or user_prompt}\n"
             f"Original Request: {user_prompt}\n\n"
-            f"Grounded Assignment & Course Materials:\n{grounded_context}\n\n"
+            f"Work from {grounded_context}.\n\n"
             f"Produce a thorough, submission-grade worked solution document:\n"
             f"1. Break down EVERY question/part clearly (e.g., *Question 1*, *Question 2*, etc.).\n"
             f"2. Show full step-by-step derivations, formulas, quantitative calculations, and Markdown comparison tables where applicable.\n"
-            f"3. Cite exact slide/handout references (`[Course | File | Slide]`) for every method or assumption used.\n"
+            f"3. Cite the source number [n] for every method or assumption used.\n"
             f"4. End with a crisp *Executive Summary / Final Answers* table.\n"
         )
         solution_text = self.generate_response(prompt, context=ctx)
@@ -1149,7 +1179,7 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
             f'"correct_index": 0, '
             f'"solution": "Detailed step-by-step explanation of why the correct option is right and why key distractors are wrong."}}\n'
         )
-        raw_out = self.generate_response(prompt, context=ctx)
+        raw_out = self.generate_uncited(prompt, context=ctx)  # JSON output
 
         # Robust JSON extraction
         questions: List[Dict[str, Any]] = []

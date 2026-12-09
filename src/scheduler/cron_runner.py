@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime
@@ -11,6 +12,7 @@ from config import config
 from src.orchestrator.chief_of_staff import ChiefOfStaff
 from src.gateway.ui_cards import SlackCardBuilder
 from src.gateway.slack_logger import slack_log_router
+from src.utils.event_filters import is_office_hours
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +42,11 @@ class SwarmScheduler:
             self.tz = ZoneInfo("UTC")
 
         self._lock = threading.Lock()
+        self._state_lock = threading.RLock()
+        self._job_locks: Dict[str, threading.Lock] = {}
         self._state: Dict[str, Any] = {}
         self._load_state()
+        self._install_job_guards()
 
         self._scheduler = None
         self._stop_event = threading.Event()
@@ -58,35 +63,100 @@ class SwarmScheduler:
                 logger.info(f"Loaded persistent cron state with {len(self._state)} tracked jobs.")
                 return
             except Exception as e:
-                logger.warning(f"Failed to load cron state from {self.state_path}: {e}")
+                bad = self.state_path.with_suffix(f".corrupt-{int(time.time())}.json")
+                try:
+                    os.replace(self.state_path, bad)
+                except Exception:
+                    pass
+                logger.error(f"Cron state unreadable ({e}); moved to {bad.name}. Jobs will be treated as not yet run.")
         self._state = {}
 
     def _save_state(self):
-        """Persists cron execution timestamps to disk."""
-        try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.state_path, "w", encoding="utf-8") as f:
-                json.dump(self._state, f, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to save cron state: {e}")
+        """Persists cron execution timestamps to disk (atomic; safe across scheduler threads)."""
+        with self._state_lock:
+            try:
+                self.state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.state_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+                os.replace(tmp, self.state_path)
+            except Exception as e:
+                logger.error(f"Failed to save cron state: {e}")
 
     def record_job_run(self, job_id: str, status: str = "success", details: str = ""):
-        """Records execution timestamp and status for a cron job."""
+        """Records execution timestamp and status for a cron job. Only a success moves
+        `last_success`, which is what catch-up uses: a failed run is retried, not skipped."""
         now_iso = datetime.now(self.tz).isoformat()
-        self._state[job_id] = {
-            "last_run": now_iso,
-            "last_status": status,
-            "last_details": details,
-        }
-        self._save_state()
+        with self._state_lock:
+            prev = self._state.get(job_id) or {}
+            entry = {
+                "last_run": now_iso,
+                "last_status": status,
+                "last_details": details,
+                "last_success": prev.get("last_success") or (prev.get("last_run") if prev.get("last_status") == "success" else None),
+            }
+            if status == "success":
+                entry["last_success"] = now_iso
+            self._state[job_id] = entry
+            self._save_state()
+
+    # Jobs that both APScheduler (12h misfire grace) and the wake/startup catch-up can fire.
+    # (method name, state job id, minimum gap between successful runs; "daily" = once per local date)
+    _GUARDED_JOBS = [
+        ("trigger_morning_briefing", "daily_morning_briefing", "daily"),
+        ("trigger_deadline_scan", "afternoon_deadline_scan", "daily"),
+        ("trigger_ai_radar_newsletter", "ai_radar_newsletter", 24 * 3600),
+        ("trigger_courseworks_sync", "periodic_courseworks_sync", 30 * 60),
+        ("trigger_slack_backfill", "periodic_slack_backfill", 10 * 60),
+        ("trigger_pre_class_prep_check", "pre_class_prep_briefs", None),
+        ("trigger_meeting_dossier_check", "meeting_dossier_check", None),
+        ("trigger_health_watchdog", "health_watchdog", None),
+    ]
+
+    def _install_job_guards(self):
+        """Wrap each job so it never runs twice concurrently, and never re-runs inside its
+        period after a success (e.g. APScheduler's misfire catch-up AND the wake watcher both
+        firing the morning briefing after the laptop wakes)."""
+        import functools
+
+        for method_name, job_id, min_gap in self._GUARDED_JOBS:
+            original = getattr(self, method_name, None)
+            if original is None:
+                continue
+            lock = self._job_locks.setdefault(job_id, threading.Lock())
+
+            def make_guard(fn, job_id=job_id, min_gap=min_gap, lock=lock):
+                @functools.wraps(fn)
+                def guarded(*args, **kwargs):
+                    if not lock.acquire(blocking=False):
+                        logger.info(f"⏭️ [{job_id}] already running; skipping duplicate trigger.")
+                        return None
+                    try:
+                        last_ok = self.get_last_run(job_id)
+                        if last_ok and min_gap is not None:
+                            now = datetime.now(self.tz)
+                            done = (last_ok.date() == now.date()) if min_gap == "daily" else ((now - last_ok).total_seconds() < min_gap)
+                            if done:
+                                logger.info(f"⏭️ [{job_id}] already succeeded at {last_ok.isoformat()}; skipping duplicate trigger.")
+                                return None
+                        return fn(*args, **kwargs)
+                    finally:
+                        lock.release()
+                return guarded
+
+            setattr(self, method_name, make_guard(original))
 
     def get_last_run(self, job_id: str) -> Optional[datetime]:
-        """Returns the datetime of the last successful or recorded execution."""
+        """Returns the datetime of the last SUCCESSFUL execution (failures don't count)."""
         entry = self._state.get(job_id)
-        if not entry or not entry.get("last_run"):
+        if not entry:
+            return None
+        stamp = entry.get("last_success")
+        if not stamp and entry.get("last_status") == "success":
+            stamp = entry.get("last_run")  # state written before last_success existed
+        if not stamp:
             return None
         try:
-            dt = datetime.fromisoformat(entry["last_run"])
+            dt = datetime.fromisoformat(stamp)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=self.tz)
             else:
@@ -255,7 +325,9 @@ class SwarmScheduler:
 
             details = f"Delivered morning briefings to {', '.join(channels_contacted)} (catchup={is_catchup})"
             self.orchestrator.daily_logger.log_cron("daily_morning_briefing", details=details)
-            self.record_job_run("daily_morning_briefing", status="success", details=details)
+            delivered = bool(channels_contacted) or not self.slack_app
+            self.record_job_run("daily_morning_briefing", status="success" if delivered else "error",
+                                details=details if delivered else "No briefing could be posted to Slack.")
             slack_log_router.post_log(
                 category="Morning Briefing",
                 summary=f"Dispatched to {', '.join(channels_contacted) or 'none'}",
@@ -307,10 +379,12 @@ class SwarmScheduler:
                 is_catchup=is_catchup,
             )
 
+            delivered = not self.slack_app
             if self.slack_app:
                 academic_cid = self._resolve_channel("academic-copilot")
                 try:
                     SlackCardBuilder.post_payload(self.slack_app.client, academic_cid, scan_payload)
+                    delivered = True
                     logger.info(f"✅ Delivered afternoon academic deadline scan to channel '{academic_cid}' (#academic-copilot).")
                 except Exception as e:
                     logger.error(f"Failed to post afternoon academic scan to Slack: {e}")
@@ -325,7 +399,8 @@ class SwarmScheduler:
                     except Exception as e:
                         logger.error(f"Failed to post afternoon career scan to Slack: {e}")
 
-            self.record_job_run("afternoon_deadline_scan", status="success", details=detail)
+            self.record_job_run("afternoon_deadline_scan", status="success" if delivered else "error",
+                                details=detail if delivered else "Scan could not be posted to Slack.")
             slack_log_router.post_log(
                 category="Deadline Scan",
                 summary="Afternoon priority scan completed",
@@ -595,9 +670,11 @@ class SwarmScheduler:
             radar_payload = SlackCardBuilder.build_ai_radar_newsletter_payload(briefing, is_catchup=is_catchup)
             radar_cid = self._resolve_channel("ai-radar")
 
+            delivered = not self.slack_app
             if self.slack_app:
                 try:
                     SlackCardBuilder.post_payload(self.slack_app.client, radar_cid, radar_payload)
+                    delivered = True
                     logger.info(f"✅ Delivered AI Radar newsletter to channel '{radar_cid}' (#ai-radar).")
                 except Exception as e:
                     logger.error(f"Failed to deliver AI Radar newsletter to Slack: {e}")
@@ -605,7 +682,8 @@ class SwarmScheduler:
             details = f"Delivered AI Radar newsletter to {radar_cid} (catchup={is_catchup})"
             if hasattr(self.orchestrator, "daily_logger"):
                 self.orchestrator.daily_logger.log_cron("ai_radar_newsletter", details=details)
-            self.record_job_run("ai_radar_newsletter", status="success", details=details)
+            self.record_job_run("ai_radar_newsletter", status="success" if delivered else "error",
+                                details=details if delivered else "Newsletter could not be posted to Slack.")
             slack_log_router.post_log(
                 category="AI Radar",
                 summary="Delivered technical digest to #ai-radar",
@@ -683,7 +761,7 @@ class SwarmScheduler:
             for ev in events:
                 title = ev.get("title") or ev.get("summary") or ""
                 t_low = title.lower()
-                if any(skip in t_low for skip in ["due:", "reading:", "quiz:", "deep work:", "oh", "office hour", "lecture", "session "]):
+                if is_office_hours(title) or any(skip in t_low for skip in ["due:", "reading:", "quiz:", "deep work:", "lecture", "session "]):
                     continue
                 st_raw = ev.get("start") or ""
                 try:

@@ -95,6 +95,9 @@ Rules for outreach messages:
 
     def format_discovered_leads_summary(self, drafts: List[Dict[str, Any]]) -> str:
         """Formats discovered leads and drafts into an approval summary."""
+        if not drafts:
+            reason = getattr(self.apollo, "last_error", "") or "No leads returned."
+            return f"*Apollo Lead Discovery:* no leads queued. {reason}"
         lines = [
             f"🎯 *Apollo Lead Discovery: {len(drafts)} High-Tier AI Systems Leads Queued*\n",
             "All drafts have been logged to `data/career_outreach_tracker.xlsx` as `DRAFT` pending your approval:\n",
@@ -105,12 +108,19 @@ Rules for outreach messages:
                 f"  Email: `{d['email'] or 'N/A'}` | LinkedIn: <{d['linkedin_url']}|Profile>\n"
                 f"  > _{d['draft_message'].replace(chr(10), ' ')[:140]}..._\n"
             )
-        lines.append("💡 Click *Approve* in Slack or say `'approve outreach #ID'` to mark as SENT.")
+        lines.append("💡 Click *Approve* in Slack or say `'approve outreach #ID'` once you've sent it, to mark it SENT in the tracker.")
         return "\n".join(lines)
 
     def approve_and_send(self, outreach_id: int) -> bool:
-        """Marks outreach as APPROVED / SENT in Excel and queues follow-up due in 5 days."""
-        return self.tracker.update_status(outreach_id, ExcelCareerTracker.STATUS_SENT)
+        """Records an approved outreach as SENT (Argus does not send it; you do) and queues a
+        follow-up in 5 days. Only a DRAFT can be approved, so a repeat click is a no-op (False)."""
+        return self.tracker.update_status(
+            outreach_id, ExcelCareerTracker.STATUS_SENT, only_from=[ExcelCareerTracker.STATUS_DRAFT]
+        )
+
+    def skip_outreach(self, outreach_id: int) -> bool:
+        """Skips a DRAFT. Never overwrites an outreach already approved/sent."""
+        return self.tracker.update_status(outreach_id, "SKIPPED", only_from=[ExcelCareerTracker.STATUS_DRAFT])
 
     def get_pipeline_summary(self) -> Dict[str, Any]:
         """Retrieves stats and pending follow-ups from the spreadsheet."""

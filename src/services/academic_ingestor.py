@@ -1,8 +1,11 @@
+import gc
 import hashlib
 import json
 import logging
 import os
 import re
+
+from src.services import document_extractors
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from config import config
@@ -40,21 +43,61 @@ class AcademicIngestor:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
         self._state = self._load_state()
 
+    STATE_VERSION = 2  # v2: registry keyed by docs-relative path; doc ids include that path
+
+    def _fresh_state(self) -> Dict[str, Any]:
+        return {
+            "version": self.STATE_VERSION,
+            "collection": self.vector_store.collection_name,
+            "files": {},
+            "pending_deletes": [],
+        }
+
     def _load_state(self) -> Dict[str, Any]:
-        """Loads persistent indexing state from disk."""
+        """Loads persistent indexing state. The registry describes what is in ONE collection:
+        if it was written for another collection (or an older layout) it is discarded, so
+        switching collections triggers a full, correct re-index instead of 'all unchanged'."""
         if self.state_file.exists():
             try:
-                return json.loads(self.state_file.read_text(encoding="utf-8"))
+                st = json.loads(self.state_file.read_text(encoding="utf-8"))
+                if st.get("version") == self.STATE_VERSION and st.get("collection") == self.vector_store.collection_name:
+                    st.setdefault("files", {})
+                    st.setdefault("pending_deletes", [])
+                    return st
+                logger.info(
+                    f"Ingest state is for collection '{st.get('collection')}' (v{st.get('version', 1)}); "
+                    f"starting fresh for '{self.vector_store.collection_name}' (v{self.STATE_VERSION})."
+                )
             except Exception as e:
                 logger.warning(f"Could not load ingest state file {self.state_file}: {e}")
-        return {"files": {}}
+        return self._fresh_state()
 
     def _save_state(self):
-        """Persists indexing state to disk."""
+        """Persists indexing state to disk (atomically)."""
         try:
-            self.state_file.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+            tmp = self.state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+            os.replace(tmp, self.state_file)
         except Exception as e:
             logger.warning(f"Failed to write ingest state file {self.state_file}: {e}")
+
+    def _registry_key(self, file_path: Path) -> str:
+        """Path relative to the docs root, so host and container runs share one registry entry."""
+        try:
+            return file_path.resolve().relative_to(self.docs_dir.resolve()).as_posix()
+        except ValueError:
+            return str(file_path.resolve())
+
+    def _delete_or_defer(self, doc_ids: List[str]) -> int:
+        """Delete chunk ids; if Qdrant refuses, remember them and retry on the next scan
+        instead of forgetting them (which would leave orphans forever)."""
+        if not doc_ids:
+            return 0
+        if self.vector_store.delete_documents(doc_ids):
+            return len(doc_ids)
+        self._state.setdefault("pending_deletes", []).extend(doc_ids)
+        logger.warning(f"Deferred deletion of {len(doc_ids)} stale chunk(s); will retry next scan.")
+        return 0
 
     def _compute_file_hash(self, file_path: Path) -> str:
         """Computes SHA-256 hash of a file for incremental change detection."""
@@ -131,6 +174,14 @@ class AcademicIngestor:
             except Exception as e:
                 logger.error(f"Failed to read text file {file_path}: {e}")
 
+        else:
+            # Word, PowerPoint, Excel/CSV, notebooks, HTML/RTF, images (OCR), zip archives...
+            try:
+                pages = document_extractors.extract(file_path, pdf_extractor=self.extract_text_from_file)
+            except Exception as e:
+                logger.error(f"Failed to extract {file_path.name}: {e}")
+                pages = []
+
         return pages
 
     def chunk_text(self, text: str, chunk_size: int = 500, overlap: int = 100) -> List[str]:
@@ -204,9 +255,20 @@ class AcademicIngestor:
         current_seen_paths = set()
         indexed_items: List[Dict[str, Any]] = []
 
+        # Re-read state each scan: another process (scheduler vs. a manual re-index) may have
+        # updated it since this instance was created.
+        self._state = self._load_state()
         files_registry = self._state.setdefault("files", {})
 
-        for root, _, files in os.walk(scan_path):
+        # Retry deletions that failed on an earlier scan
+        pending = self._state.get("pending_deletes") or []
+        if pending:
+            self._state["pending_deletes"] = []
+            deleted_chunks += self._delete_or_defer(list(dict.fromkeys(pending)))
+
+        for root, dirs, files in os.walk(scan_path):
+            # Skip hidden folders (e.g. the '.images' folders PDF ingestion writes slide images into)
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
             root_path = Path(root)
             try:
                 rel_parts = root_path.relative_to(scan_path).parts
@@ -216,12 +278,13 @@ class AcademicIngestor:
             course_name = self.clean_course_name(top_folder)
 
             for file in files:
-                if file.startswith(".") or not file.endswith((".pdf", ".md", ".markdown", ".txt")):
+                if file.startswith(".") or file.startswith("~$") or Path(file).suffix.lower() not in document_extractors.INGESTIBLE_EXTS:
                     continue
 
                 file_path = root_path / file
                 str_path = str(file_path.resolve())
-                current_seen_paths.add(str_path)
+                reg_key = self._registry_key(file_path)
+                current_seen_paths.add(reg_key)
                 total_files += 1
 
                 try:
@@ -231,8 +294,8 @@ class AcademicIngestor:
                     continue
 
                 # Incremental check: is this file already indexed with identical hash?
-                existing_entry = files_registry.get(str_path)
-                if not force_reindex and existing_entry and existing_entry.get("sha256") == file_hash:
+                existing_entry = files_registry.get(reg_key)
+                if not force_reindex and existing_entry and existing_entry.get("sha256") == file_hash and existing_entry.get("complete", True):
                     skipped_files += 1
                     indexed_items.append({
                         "course": course_name,
@@ -244,18 +307,23 @@ class AcademicIngestor:
 
                 # If file previously existed with different content, purge old chunks
                 if existing_entry and existing_entry.get("doc_ids"):
-                    old_ids = existing_entry["doc_ids"]
-                    self.vector_store.delete_documents(old_ids)
-                    deleted_chunks += len(old_ids)
+                    deleted_chunks += self._delete_or_defer(existing_entry["doc_ids"])
 
                 # Parse and chunk new/updated file
                 pages = self.extract_text_from_file(file_path)
                 if not pages:
+                    # Nothing extractable (scanned page, photo, empty file). Remember it so it
+                    # isn't re-parsed / re-OCR'd on every scan; a content change re-checks it.
+                    files_registry[reg_key] = {
+                        "sha256": file_hash, "complete": True, "doc_ids": [], "chunk_count": 0,
+                        "course": course_name, "doc_type": self.detect_doc_type(file), "empty": True,
+                    }
+                    indexed_items.append({"course": course_name, "file": file_path.name, "chunks": 0, "status": "no_text"})
                     continue
 
                 doc_type = self.detect_doc_type(file)
-                file_chunk_count = 0
                 file_doc_ids = []
+                pending_docs: List[Dict[str, Any]] = []
 
                 for page_entry in pages:
                     page_label = page_entry["page"]
@@ -266,7 +334,9 @@ class AcademicIngestor:
                         chunks = ["(This page contains visual diagrams or images with no extractable text.)"]
 
                     for chunk_idx, chunk in enumerate(chunks):
-                        chunk_hash = hashlib.md5(f"{file_path.name}_{page_label}_{chunk_idx}_{chunk[:60]}".encode()).hexdigest()[:12]
+                        # The docs-relative path is part of the id: two files with the same name
+                        # (or a copy in another course folder) must never overwrite each other's chunks.
+                        chunk_hash = hashlib.md5(f"{reg_key}|{page_label}|{chunk_idx}|{chunk[:60]}".encode()).hexdigest()[:16]
                         doc_id = f"acad_{re.sub(r'[^a-zA-Z0-9]', '', file_path.stem)}_{chunk_hash}"
                         file_doc_ids.append(doc_id)
 
@@ -280,20 +350,28 @@ class AcademicIngestor:
                             "image_paths": image_paths,
                         }
 
-                        success = self.vector_store.index_document(
-                            doc_id=doc_id,
-                            title=f"{course_name} - {file_path.stem} ({page_label})",
-                            text=chunk,
-                            domain="academic",
-                            metadata=metadata,
-                        )
-                        if success:
-                            file_chunk_count += 1
-                            new_chunks += 1
+                        pending_docs.append({
+                            "doc_id": doc_id,
+                            "title": f"{course_name} - {file_path.stem} ({page_label})",
+                            "text": chunk,
+                            "domain": "academic",
+                            "metadata": metadata,
+                        })
 
-                # Update registry for this file
-                files_registry[str_path] = {
-                    "sha256": file_hash,
+                file_chunk_count = self.vector_store.index_documents(pending_docs)
+                new_chunks += file_chunk_count
+                complete = file_chunk_count == len(pending_docs)
+                if not complete:
+                    logger.warning(
+                        f"Indexed only {file_chunk_count}/{len(pending_docs)} chunks of {reg_key}; "
+                        f"it will be retried on the next scan."
+                    )
+
+                # Update registry for this file. An incomplete file keeps no hash, so the
+                # next scan re-indexes it instead of skipping it as 'unchanged'.
+                files_registry[reg_key] = {
+                    "sha256": file_hash if complete else None,
+                    "complete": complete,
                     "mtime": file_path.stat().st_mtime,
                     "size": file_path.stat().st_size,
                     "doc_ids": file_doc_ids,
@@ -306,16 +384,19 @@ class AcademicIngestor:
                     "course": course_name,
                     "file": file_path.name,
                     "chunks": file_chunk_count,
-                    "status": "indexed",
+                    "status": "indexed" if complete else "partial",
                 })
+                # Checkpoint so a crash (OOM, restart) mid-scan keeps the work done so far.
+                if updated_files % 20 == 0:
+                    self._save_state()
+                    gc.collect()
 
         # Purge entries for files that were deleted from disk
-        removed_paths = [p for p in files_registry if p.startswith(str(scan_path.resolve())) and p not in current_seen_paths]
+        scan_prefix = self._registry_key(scan_path)
+        scan_prefix = "" if scan_prefix == "." else scan_prefix.rstrip("/") + "/"
+        removed_paths = [p for p in files_registry if p.startswith(scan_prefix) and p not in current_seen_paths]
         for rp in removed_paths:
-            orphan_ids = files_registry[rp].get("doc_ids", [])
-            if orphan_ids:
-                self.vector_store.delete_documents(orphan_ids)
-                deleted_chunks += len(orphan_ids)
+            deleted_chunks += self._delete_or_defer(files_registry[rp].get("doc_ids", []))
             del files_registry[rp]
 
         self._save_state()
@@ -540,7 +621,7 @@ class AcademicIngestor:
             if course.lower().strip() in generic_subfolder_names and file_path_str:
                 for part in Path(file_path_str).parts:
                     cleaned_part = self.clean_course_name(part)
-                    if any(k in cleaned_part.lower() for k in ["financial planning", "corporate innovator", "4701", "4118", "6998", "business analytics", "career management", "4000", "python"]):
+                    if any(k in cleaned_part.lower() for k in ["financial planning", "corporate innovator", "4701", "business analytics", "career management", "4000", "python"]):
                         course = cleaned_part
                         break
 

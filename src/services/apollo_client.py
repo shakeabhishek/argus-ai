@@ -35,6 +35,7 @@ class ApolloClient:
     ]
 
     def __init__(self, api_key: Optional[str] = None):
+        self.last_error: str = ""
         self.api_key = api_key if api_key is not None else config.APOLLO_API_KEY
 
     @property
@@ -87,56 +88,13 @@ class ApolloClient:
                     if leads:
                         return leads
             except Exception as e:
-                logger.warning(f"Apollo API request failed: {e}. Falling back to simulation leads.")
+                self.last_error = f"Apollo API request failed: {e}"
+                logger.warning(self.last_error)
+                return []
+            self.last_error = "Apollo returned no people for these titles/companies."
+            return []
 
-        # Realistic high-signal simulation leads for AI Infrastructure
-        return self._get_simulation_leads()[:limit]
-
-    def _get_simulation_leads(self) -> List[Dict[str, Any]]:
-        return [
-            {
-                "name": "Alex Rivera",
-                "company": "Scale AI",
-                "role": "Head of Inference Platform",
-                "email": "alex.rivera@scale.com",
-                "linkedin_url": "https://linkedin.com/in/alexrivera-scale",
-                "tech_stack": ["vLLM", "PagedAttention", "CUDA", "TensorRT-LLM"],
-                "notes": "Scaling multi-tenant inference clusters, optimizing TTFT and memory fragmentation.",
-            },
-            {
-                "name": "Elena Rostova",
-                "company": "Modal",
-                "role": "VP of Machine Learning Infrastructure",
-                "email": "elena.rostova@modal.com",
-                "linkedin_url": "https://linkedin.com/in/elena-modal-infra",
-                "tech_stack": ["Serverless GPU", "Container Checkpointing", "Triton", "FastAPI"],
-                "notes": "Minimizing GPU container cold-starts and managing high-density GPU allocation.",
-            },
-            {
-                "name": "Marcus Vance",
-                "company": "Together AI",
-                "role": "Inference Engineering Manager",
-                "email": "marcus.vance@together.xyz",
-                "linkedin_url": "https://linkedin.com/in/marcusvance-together",
-                "tech_stack": ["FlashAttention-3", "RadixAttention", "Continuous Batching"],
-                "notes": "Tuning prefix caching and FP8 GEMM performance on H100 Hopper nodes.",
-            },
-            {
-                "name": "Devin Patel",
-                "company": "CoreWeave",
-                "role": "Director of GPU Infrastructure",
-                "email": "devin.patel@coreweave.com",
-                "linkedin_url": "https://linkedin.com/in/devinpatel-coreweave",
-                "tech_stack": ["InfiniBand", "Slurm", "Kubernetes", "H100 NVLink"],
-                "notes": "Large-scale multi-node cluster interconnects and resilient training fabrics.",
-            },
-            {
-                "name": "Chloe Chen",
-                "company": "Anyscale",
-                "role": "Staff AI Systems Engineer",
-                "email": "chloe.chen@anyscale.com",
-                "linkedin_url": "https://linkedin.com/in/chloechen-ray",
-                "tech_stack": ["Ray Serve", "Speculative Decoding", "Distributed KV Cache"],
-                "notes": "Ray distributed actor scheduling and dynamic token batching runtimes.",
-            },
-        ]
+        # No fabricated leads: invented people with real-company emails must never reach the tracker.
+        self.last_error = "APOLLO_API_KEY is not configured."
+        logger.warning(f"Apollo lead search skipped: {self.last_error}")
+        return []

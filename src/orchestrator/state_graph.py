@@ -28,7 +28,7 @@ class ArgusStateDict(TypedDict, total=False):
     active_domain: str
     agent_output: Dict[str, Any]
     pending_action: Optional[Dict[str, Any]]
-    approval_status: str  # 'NONE', 'PENDING', 'APPROVED', 'SKIPPED'
+    approval_status: str  # 'NONE', 'PENDING', 'APPROVED', 'SKIPPED', 'UNCHANGED'
     status: str           # 'running', 'interrupted_for_approval', 'completed', 'failed'
     current_node: str
     step_history: List[str]
@@ -220,16 +220,13 @@ class ArgusStateGraph:
         history.append("human_approval_resumed")
         logger.info(f"[LangGraph] Human-in-the-Loop: Resumed with decision '{decision}'")
 
+        pending = state.get("pending_action") or {}
         if decision == "approve":
-            approval_status = "APPROVED"
-            pending = state.get("pending_action")
-            if pending and "id" in pending:
-                self.orchestrator.career_agent.approve_and_send(pending["id"])
+            changed = "id" in pending and self.orchestrator.career_agent.approve_and_send(pending["id"])
+            approval_status = "APPROVED" if changed else "UNCHANGED"
         else:
-            approval_status = "SKIPPED"
-            pending = state.get("pending_action")
-            if pending and "id" in pending:
-                self.orchestrator.career_agent.tracker.update_status(pending["id"], "SKIPPED")
+            changed = "id" in pending and self.orchestrator.career_agent.skip_outreach(pending["id"])
+            approval_status = "SKIPPED" if changed else "UNCHANGED"
 
         return {
             "approval_status": approval_status,

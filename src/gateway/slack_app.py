@@ -2,10 +2,11 @@ import copy
 from datetime import datetime, timezone
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import threading
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from config import config
 from src.orchestrator.chief_of_staff import ChiefOfStaff
 from src.orchestrator.state_graph import ArgusStateGraph
@@ -50,25 +51,34 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             except Exception as e:
                 logger.debug(f"Could not load active_threads.json: {e}")
 
+        threads_lock = threading.Lock()
+
         def save_active_threads():
             try:
+                with threads_lock:
+                    snapshot = [list(t) for t in active_argus_threads]
                 threads_store_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(threads_store_path, "w", encoding="utf-8") as f:
-                    json.dump({"threads": [list(t) for t in active_argus_threads]}, f, indent=2)
+                tmp = threads_store_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"threads": snapshot}, indent=2), encoding="utf-8")
+                os.replace(tmp, threads_store_path)
             except Exception as e:
-                logger.debug(f"Could not save active_threads.json: {e}")
+                logger.warning(f"Could not save active_threads.json: {e}")
 
         def mark_thread_active(ch_id: str, th_ts: str):
             if ch_id and th_ts:
                 key = (ch_id, th_ts)
-                if key not in active_argus_threads:
+                with threads_lock:
+                    if key in active_argus_threads:
+                        return
                     active_argus_threads.add(key)
-                    save_active_threads()
+                save_active_threads()
 
         bot_user_id: Optional[str] = None
         try:
             auth_info = app.client.auth_test()
             bot_user_id = auth_info.get("user_id")
+            from src.utils import citations as _citations
+            _citations.SLACK_WORKSPACE_URL = auth_info.get("url") or ""
             logger.info(f"Connected to Slack as Bot User ID: {bot_user_id}")
         except Exception as e:
             logger.warning(f"Could not fetch bot user_id on initialization: {e}")
@@ -273,10 +283,9 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                         m_txt = m.get("text", "")
                         username = m.get("username", "")
 
-                        is_argus_msg = (
+                        is_argus_msg = bool(
                             (current_bot_id and u == current_bot_id)
-                            or bool(b)
-                            or username == "Argus"
+                            or (b and username == "Argus")
                             or (current_bot_id and f"<@{current_bot_id}>" in m_txt)
                         )
                         if not is_participant and is_argus_msg:
@@ -311,6 +320,17 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             except Exception:
                 pass
         processed_message_ts: set = set()
+        processed_lock = threading.Lock()
+
+        def claim_message(ts: str) -> bool:
+            """True exactly once per message ts across the event handler and the poller."""
+            if not ts:
+                return False
+            with processed_lock:
+                if ts in processed_message_ts:
+                    return False
+                processed_message_ts.add(ts)
+                return True
 
         def process_thread_reply(
             channel_id: str,
@@ -323,9 +343,8 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             files: Optional[List[Dict[str, Any]]] = None,
         ):
             """Processes an unmentioned user reply inside an active Argus thread."""
-            if not msg_ts or msg_ts in processed_message_ts:
+            if not claim_message(msg_ts):
                 return
-            processed_message_ts.add(msg_ts)
 
             current_bot = get_bot_id(client)
             if current_bot and (user == current_bot or f"<@{current_bot}>" in text):
@@ -451,6 +470,12 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     )
                 except Exception as e:
                     logger.debug(f"Error recording thread bot reply to slack_memory: {e}")
+            except Exception as e:
+                logger.exception(f"Thread reply failed: {e}")
+                try:
+                    client.chat_postMessage(channel=channel_id, thread_ts=thread_ts, text=f"Sorry, I hit an error handling that and could not answer: `{type(e).__name__}: {str(e)[:200]}`")
+                except Exception:
+                    pass
             finally:
                 try:
                     client.assistant_threads_setStatus(channel_id=channel_id, thread_ts=thread_ts, status="")
@@ -519,6 +544,12 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 if "text" not in post_kwargs:
                     post_kwargs["text"] = clean_reply
                 say(**post_kwargs)
+            except Exception as e:
+                logger.exception(f"Assistant message failed: {e}")
+                try:
+                    say(text=f"Sorry, I hit an error handling that and could not answer: `{type(e).__name__}: {str(e)[:200]}`")
+                except Exception:
+                    pass
             finally:
                 set_status(status="")
 
@@ -667,6 +698,12 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     )
                 except Exception as e:
                     logger.debug(f"Error recording bot reply to slack_memory: {e}")
+            except Exception as e:
+                logger.exception(f"App mention failed: {e}")
+                try:
+                    say(text=f"Sorry, I hit an error handling that and could not answer: `{type(e).__name__}: {str(e)[:200]}`", thread_ts=thread_ts)
+                except Exception:
+                    pass
             finally:
                 try:
                     client.assistant_threads_setStatus(channel_id=channel_id, thread_ts=thread_ts, status="")
@@ -810,6 +847,12 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                         )
                     except Exception as e:
                         logger.debug(f"Error recording DM bot reply to slack_memory: {e}")
+                except Exception as e:
+                    logger.exception(f"DM failed: {e}")
+                    try:
+                        say(text=f"Sorry, I hit an error handling that and could not answer: `{type(e).__name__}: {str(e)[:200]}`")
+                    except Exception:
+                        pass
                 finally:
                     try:
                         client.assistant_threads_setStatus(channel_id=channel_id, thread_ts=dm_thread_ts, status="")
@@ -838,8 +881,14 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     )
                 return
 
-            # Any reply inside a thread in an Argus channel is automatically processed without requiring @Argus mention
-            mark_thread_active(channel_id, thread_ts)
+            # Unmentioned replies are answered only in threads Argus is part of (it replied there,
+            # was mentioned there, or the thread is already tracked) - not every thread in the channel.
+            if (channel_id, thread_ts) not in active_argus_threads:
+                is_participant, _ = get_thread_context_and_participation(
+                    client, channel_id, thread_ts, msg_ts, get_bot_id(client)
+                )
+                if not is_participant:
+                    return
 
             process_thread_reply(
                 channel_id=channel_id,
@@ -855,34 +904,47 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
         # ==========================================
         # 4. Interactive Action Buttons
         # ==========================================
+        def _find_paused_outreach_run(outreach_id: int):
+            for tid in graph.list_interrupted_runs():
+                st = graph.get_run_state(tid)
+                if st and st.pending_action and st.pending_action.get("id") == outreach_id:
+                    return tid
+            return None
+
         @app.action("approve_outreach_action")
         def handle_approve_outreach(ack, body, say):
             ack()
             outreach_id = int(body["actions"][0]["value"])
             user = body.get("user", {}).get("username") or "user"
-            orchestrator.career_agent.approve_and_send(outreach_id)
-            # Rehydrate & complete matching interrupted LangGraph run if paused
-            for tid in graph.list_interrupted_runs():
-                st = graph.get_run_state(tid)
-                if st and st.pending_action and st.pending_action.get("id") == outreach_id:
-                    graph.resume_after_approval(tid, action="approve")
-                    logger.info(f"[LangGraph] Resumed interrupted run '{tid}' on Slack approval.")
-                    break
-            say(f"[Approved] Outreach ID `#{outreach_id}` approved by @{user}. Marked as SENT in Excel tracker. Follow-up scheduled.")
+            # A paused LangGraph run owns the approval when one exists (it records SENT itself);
+            # otherwise update the tracker directly. Either way the DRAFT->SENT change happens once.
+            tid = _find_paused_outreach_run(outreach_id)
+            if tid:
+                st = graph.resume_after_approval(tid, action="approve")
+                changed = bool(st and st.approval_status == "APPROVED")
+                logger.info(f"[LangGraph] Resumed interrupted run '{tid}' on Slack approval.")
+            else:
+                changed = orchestrator.career_agent.approve_and_send(outreach_id)
+            if changed:
+                say(f"[Approved] Outreach `#{outreach_id}` marked SENT by @{user} (send it yourself if you haven't). Follow-up due in 5 days.")
+            else:
+                say(f"Outreach `#{outreach_id}` was not changed: it is no longer a DRAFT (already approved or skipped), or it doesn't exist.")
 
         @app.action("skip_outreach_action")
         def handle_skip_outreach(ack, body, say):
             ack()
             outreach_id = int(body["actions"][0]["value"])
-            orchestrator.career_agent.tracker.update_status(outreach_id, "SKIPPED")
-            # Rehydrate & complete matching interrupted LangGraph run if paused
-            for tid in graph.list_interrupted_runs():
-                st = graph.get_run_state(tid)
-                if st and st.pending_action and st.pending_action.get("id") == outreach_id:
-                    graph.resume_after_approval(tid, action="skip")
-                    logger.info(f"[LangGraph] Resumed interrupted run '{tid}' on Slack skip.")
-                    break
-            say(f"[Skipped] Outreach ID `#{outreach_id}` skipped and archived in Excel tracker.")
+            tid = _find_paused_outreach_run(outreach_id)
+            if tid:
+                st = graph.resume_after_approval(tid, action="skip")
+                changed = bool(st and st.approval_status == "SKIPPED")
+                logger.info(f"[LangGraph] Resumed interrupted run '{tid}' on Slack skip.")
+            else:
+                changed = orchestrator.career_agent.skip_outreach(outreach_id)
+            if changed:
+                say(f"[Skipped] Outreach `#{outreach_id}` skipped in the tracker.")
+            else:
+                say(f"Outreach `#{outreach_id}` was not changed: it is no longer a DRAFT (already approved or skipped), or it doesn't exist.")
 
         @app.action("edit_outreach_action")
         def handle_edit_outreach(ack, body, say):
@@ -1028,6 +1090,15 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
         # ==========================================
         # Interactive Gmail Triage, Study Timeblocks, & Langfuse Feedback Actions
         # ==========================================
+        def _already_handled(client, ch_id, user_id, status: str, what: str):
+            if ch_id and user_id:
+                msg = (f"This {what} is no longer available (it may have expired)." if status == "missing"
+                       else f"This {what} was already handled (`{status}`); nothing was done.")
+                try:
+                    client.chat_postEphemeral(channel=ch_id, user=user_id, text=msg)
+                except Exception:
+                    pass
+
         @app.action("gmail_send_draft")
         def handle_gmail_send_draft(ack, body, client):
             ack()
@@ -1036,15 +1107,17 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                rec = pending_actions.get(act_key)
+                rec, prev = pending_actions.claim(act_key, "sending")
                 if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "email draft")
                     return
                 p = rec.get("payload", {})
                 to_raw = p.get("from", "")
                 m_email = re.search(r"<([^>]+@[^>]+)>", to_raw)
                 to_addr = m_email.group(1) if m_email else to_raw.strip()
                 subj = p.get("subject", "Re: Follow-up")
-                if not subj.lower().startswith("re:"):
+                is_reply = bool(p.get("message_id") or p.get("thread_id"))
+                if is_reply and not subj.lower().startswith("re:"):
                     subj = f"Re: {subj}"
                 res = orchestrator.comms_agent.workspace.send_email(
                     to=to_addr,
@@ -1053,6 +1126,16 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     thread_id=p.get("thread_id") or None,
                     approved_by_user=True,
                 )
+                if res.get("status") != "sent":
+                    # Put it back so the user can retry once the problem is fixed.
+                    pending_actions.mark_status(act_key, "pending")
+                    if ch_id and user_id:
+                        client.chat_postEphemeral(
+                            channel=ch_id,
+                            user=user_id,
+                            text=f"Email to *{to_addr}* was NOT sent: {res.get('error') or res.get('status')}. The draft is still pending; you can retry.",
+                        )
+                    return
                 if p.get("message_id"):
                     orchestrator.comms_agent.workspace.mark_email_as_read(p["message_id"])
                 pending_actions.mark_status(act_key, "sent")
@@ -1060,7 +1143,7 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     client.chat_postEphemeral(
                         channel=ch_id,
                         user=user_id,
-                        text=f"✅ Approved & sent email to *{to_addr}* (`{subj}`) — status: `{res.get('status')}`.",
+                        text=f"✅ Sent email to *{to_addr}* (`{subj}`).",
                     )
             except Exception as e:
                 logger.error(f"Error handling gmail_send_draft: {e}")
@@ -1073,7 +1156,10 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                pending_actions.mark_status(act_key, "discarded")
+                rec, prev = pending_actions.claim(act_key, "discarded")
+                if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "email draft")
+                    return
                 if ch_id and user_id:
                     client.chat_postEphemeral(channel=ch_id, user=user_id, text="🗑️ Outbound email draft discarded (nothing was sent).")
             except Exception as e:
@@ -1089,12 +1175,10 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 ch_id = (body.get("channel") or {}).get("id")
                 msg_obj = body.get("message") or {}
                 th_ts = msg_obj.get("thread_ts") or msg_obj.get("ts")
-                rec = pending_actions.get(act_key)
+                rec, prev = pending_actions.claim(act_key, "solving", from_statuses=("pending", "failed"))
                 if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "solve request")
                     return
-                if rec.get("status") == "solving":
-                    return
-                pending_actions.mark_status(act_key, "solving")
                 payload_data = rec.get("payload", {})
                 target_ch = ch_id or payload_data.get("channel_id")
                 target_th = th_ts or payload_data.get("thread_ts")
@@ -1158,7 +1242,10 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                pending_actions.mark_status(act_key, "cancelled")
+                rec, prev = pending_actions.claim(act_key, "cancelled")
+                if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "solve request")
+                    return
                 if ch_id and user_id:
                     client.chat_postEphemeral(channel=ch_id, user=user_id, text="⏭️ Cancelled assignment solution generation.")
             except Exception as e:
@@ -1172,8 +1259,9 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                rec = pending_actions.get(act_key)
+                rec, prev = pending_actions.claim(act_key, "snoozed")
                 if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "email")
                     return
                 p = rec.get("payload", {})
                 orchestrator.todo_manager.add_task(
@@ -1183,7 +1271,6 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     priority="P1_HIGH",
                     notes=f"Snoozed 24h from Slack triage. Message ID: {p.get('message_id', '')}",
                 )
-                pending_actions.mark_status(act_key, "snoozed")
                 if ch_id and user_id:
                     client.chat_postEphemeral(
                         channel=ch_id,
@@ -1201,13 +1288,16 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                rec = pending_actions.get(act_key)
+                rec, prev = pending_actions.claim(act_key, "archived")
                 if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "email")
                     return
                 p = rec.get("payload", {})
-                if p.get("message_id"):
-                    orchestrator.comms_agent.workspace.archive_email(p["message_id"])
-                pending_actions.mark_status(act_key, "archived")
+                if p.get("message_id") and not orchestrator.comms_agent.workspace.archive_email(p["message_id"]):
+                    pending_actions.mark_status(act_key, "pending")
+                    if ch_id and user_id:
+                        client.chat_postEphemeral(channel=ch_id, user=user_id, text=f"Could not archive *{p.get('subject', 'email')}* in Gmail (see logs). Nothing changed.")
+                    return
                 if ch_id and user_id:
                     client.chat_postEphemeral(
                         channel=ch_id,
@@ -1225,8 +1315,9 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                 act_key = body["actions"][0]["value"]
                 user_id = body.get("user", {}).get("id")
                 ch_id = (body.get("channel") or {}).get("id")
-                rec = pending_actions.get(act_key)
+                rec, prev = pending_actions.claim(act_key, "booking")
                 if not rec:
+                    _already_handled(client, ch_id, user_id, prev, "study block")
                     return
                 p = rec.get("payload", {})
                 created = orchestrator.comms_agent.workspace.create_calendar_event(
@@ -1235,6 +1326,11 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     end_time=p["end_iso"],
                     description=p.get("description", "Focus block booked via Argus."),
                 )
+                if created.get("status") not in ("created", "exists", "updated"):
+                    pending_actions.mark_status(act_key, "pending")
+                    if ch_id and user_id:
+                        client.chat_postEphemeral(channel=ch_id, user=user_id, text=f"Could not book *{p.get('summary')}*: {created.get('message', 'calendar error')}. You can retry.")
+                    return
                 pending_actions.mark_status(act_key, "booked")
                 link_str = f" · <{created['html_link']}|View on Calendar>" if created.get("html_link") else ""
                 if ch_id and user_id:
@@ -1419,77 +1515,92 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
 
         # Background active thread watcher: guarantees thread auto-replies without mentions
         def active_thread_poller():
+            """Safety net for thread replies whose Slack events were missed.
+
+            - Starts each thread's watermark at boot time: messages older than this process are
+              never treated as new (no replying to old messages after a restart).
+            - Polls busy threads often and idle ones rarely; drops threads idle > 48h.
+            - Honours Slack rate limits instead of failing silently.
+            """
             import time
-            last_checked_map: Dict[Tuple[str, str], str] = {}
+            from slack_sdk.errors import SlackApiError
+
+            boot_ts = f"{time.time():.6f}"
+            watermark: Dict[Tuple[str, str], str] = {}
+            next_poll: Dict[Tuple[str, str], float] = {}
+            THREAD_TTL = 172800  # 48h
 
             logger.info("🧵 Active thread watcher running: polling for unmentioned replies...")
             while True:
                 try:
                     time.sleep(2.0)
+                    now = time.time()
                     current_bot = get_bot_id(app.client)
-                    active_keys = list(active_argus_threads)
+                    with threads_lock:
+                        active_keys = list(active_argus_threads)
 
-                    for ch_id, th_ts in active_keys:
-                        # Poll threads active in the last 48 hours
+                    stale = []
+                    for key in active_keys:
+                        ch_id, th_ts = key
+                        last_activity = float(watermark.get(key) or th_ts or 0)
+                        if now - max(last_activity, float(th_ts or 0)) > THREAD_TTL:
+                            stale.append(key)
+                            continue
+                        if next_poll.get(key, 0) > now:
+                            continue
+
+                        oldest_ts = watermark.setdefault(key, max(boot_ts, th_ts, key=float))
                         try:
-                            th_float = float(th_ts)
-                            if (time.time() - th_float) > 172800:
+                            replies = app.client.conversations_replies(channel=ch_id, ts=th_ts, oldest=oldest_ts, limit=50)
+                        except SlackApiError as api_err:
+                            if api_err.response is not None and api_err.response.status_code == 429:
+                                retry_after = float(api_err.response.headers.get("Retry-After", 30))
+                                logger.warning(f"ActiveThreadPoller rate-limited by Slack; pausing {retry_after:.0f}s.")
+                                time.sleep(retry_after)
+                                break
+                            logger.warning(f"ActiveThreadPoller error for {ch_id}:{th_ts}: {api_err}")
+                            next_poll[key] = now + 60
+                            continue
+
+                        msgs = replies.get("messages", []) if replies.get("ok") else []
+                        newest = oldest_ts
+                        for m in msgs:
+                            m_ts = m.get("ts")
+                            if not m_ts or m_ts == th_ts or float(m_ts) <= float(oldest_ts):
                                 continue
-                        except Exception:
-                            pass
+                            newest = max(newest, m_ts, key=float)
+                            u = m.get("user")
+                            m_txt = m.get("text", "")
+                            if m.get("bot_id") or (current_bot and u == current_bot):
+                                continue
+                            if current_bot and f"<@{current_bot}>" in m_txt:
+                                continue  # app_mention handles it
+                            if m_ts in processed_message_ts:
+                                continue
+                            logger.info(f"🧵 [ActiveThreadPoller] Detected unmentioned reply in {ch_id}:{th_ts}: '{m_txt[:50]}'")
+                            process_thread_reply(
+                                channel_id=ch_id,
+                                thread_ts=th_ts,
+                                msg_ts=m_ts,
+                                text=m_txt,
+                                user=u,
+                                client=app.client,
+                                say=None,
+                                files=m.get("files"),
+                            )
+                        watermark[key] = newest
+                        idle = now - float(newest)
+                        next_poll[key] = now + (3 if idle < 600 else 15 if idle < 7200 else 60)
 
-                        is_first_poll = (ch_id, th_ts) not in last_checked_map
-                        oldest_ts = last_checked_map.get((ch_id, th_ts))
-                        try:
-                            kwargs = {"channel": ch_id, "ts": th_ts, "limit": 15}
-                            if oldest_ts:
-                                kwargs["oldest"] = oldest_ts
-
-                            replies = app.client.conversations_replies(**kwargs)
-                            if replies.get("ok"):
-                                msgs = replies.get("messages", [])
-                                if is_first_poll:
-                                    # Seed last_checked_map with the latest message timestamp so we only process new replies
-                                    if msgs:
-                                        last_checked_map[(ch_id, th_ts)] = msgs[-1].get("ts", th_ts)
-                                        for m in msgs:
-                                            if m.get("ts"):
-                                                processed_message_ts.add(m.get("ts"))
-                                    else:
-                                        last_checked_map[(ch_id, th_ts)] = th_ts
-                                    continue
-
-                                for m in msgs:
-                                    m_ts = m.get("ts")
-                                    if m_ts and (not oldest_ts or float(m_ts) > float(oldest_ts)):
-                                        last_checked_map[(ch_id, th_ts)] = m_ts
-
-                                    if not m_ts or m_ts == th_ts or m_ts in processed_message_ts:
-                                        continue
-
-                                    u = m.get("user")
-                                    b = m.get("bot_id")
-                                    m_txt = m.get("text", "")
-
-                                    if (current_bot and u == current_bot) or bool(b):
-                                        continue
-                                    if current_bot and f"<@{current_bot}>" in m_txt:
-                                        continue
-
-                                    logger.info(f"🧵 [ActiveThreadPoller] Detected unmentioned reply in {ch_id}:{th_ts}: '{m_txt[:50]}'")
-                                    process_thread_reply(
-                                        channel_id=ch_id,
-                                        thread_ts=th_ts,
-                                        msg_ts=m_ts,
-                                        text=m_txt,
-                                        user=u,
-                                        client=app.client,
-                                        say=None,
-                                    )
-                        except Exception as e:
-                            logger.debug(f"ActiveThreadPoller error for {ch_id}:{th_ts}: {e}")
+                    if stale:
+                        with threads_lock:
+                            for key in stale:
+                                active_argus_threads.discard(key)
+                                watermark.pop(key, None)
+                                next_poll.pop(key, None)
+                        save_active_threads()
                 except Exception as ex:
-                    logger.debug(f"ActiveThreadPoller loop error: {ex}")
+                    logger.warning(f"ActiveThreadPoller loop error: {ex}")
 
         try:
             threading.Thread(

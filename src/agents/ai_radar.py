@@ -97,7 +97,27 @@ Always format output clearly with bullet points, arXiv/GitHub links, and practic
                 text = f"📰 *Latest Breaking AI News from Top Communities & Twitter:*\n\n{news_lines}"
                 return {"agent": self.name, "text": text, "news": combined_news}
 
-        # Default: General Radar response
+        # Default: General Radar response, grounded in indexed papers when any are relevant
+        context = context if context is not None else {}
+        try:
+            hits = self.paper_scanner.vector_store.search(user_prompt, domain="research_paper", limit=4)
+        except Exception as e:
+            logger.warning(f"Paper search failed: {e}")
+            hits = []
+        paper_sources = []
+        for h in hits:
+            pl = h.get("payload", {})
+            if h.get("score", 0.0) < 0.6 or not pl.get("text"):
+                continue
+            meta = ", ".join(x for x in [", ".join((pl.get("authors") or [])[:2]), str(pl.get("published_date") or "")[:10]] if x)
+            paper_sources.append({
+                "label": f"{pl.get('title', 'Paper')}" + (f" ({meta})" if meta else ""),
+                "text": pl["text"][:1200],
+                "url": pl.get("url") or pl.get("pdf_url") or "",
+                "kind": "paper",
+            })
+        if paper_sources:
+            context["_sources"] = paper_sources + [s for s in (context.get("_sources") or []) if s.get("kind") != "paper"]
         response_text = self.generate_response(user_prompt, context)
         return {
             "agent": self.name,

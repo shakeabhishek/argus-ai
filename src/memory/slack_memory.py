@@ -285,6 +285,7 @@ class SlackWorkspaceMemory:
 
                 candidates.append({
                     "channel": ch,
+                    "channel_id": payload.get("channel_id", ""),
                     "user_name": payload.get("user_name", "User"),
                     "text": payload.get("text", ""),
                     "time_human": payload.get("time_human", ""),
@@ -311,6 +312,7 @@ class SlackWorkspaceMemory:
                     if not any(c.get("ts") == m.get("ts") for c in candidates):
                         candidates.append({
                             "channel": ch,
+                            "channel_id": m.get("channel_id", ""),
                             "user_name": m.get("user_name", "User"),
                             "text": m.get("text", ""),
                             "time_human": m.get("time_human", ""),
@@ -346,6 +348,41 @@ class SlackWorkspaceMemory:
             lines.append(f"• #{m['channel']} ({m['user_name']}, {m['time_human']}): \"{snippet}\"")
 
         return "\n".join(lines)
+
+    def get_cross_channel_sources(
+        self,
+        query: str,
+        current_channel: Optional[str] = None,
+        limit: int = 4,
+    ) -> List[Dict[str, Any]]:
+        """Relevant Slack messages from other channels, as citable sources (see src/utils/citations.py)."""
+        from src.utils.citations import slack_permalink
+
+        clean_cur = (current_channel or "").strip("#").lower()
+        matches = self.search_workspace(
+            query=query,
+            limit=limit,
+            exclude_channel=clean_cur if clean_cur and clean_cur != "general" else None,
+        )
+        # Only clearly related messages become sources: with real embeddings every message has
+        # some similarity, and ambient noise in the prompt invites off-topic citations.
+        matches = [
+            m for m in matches
+            if m.get("score", 0.0) >= (0.62 if m.get("source") == "qdrant_semantic" else 0.375)
+        ]
+        sources = []
+        for m in matches:
+            clean_txt = re.sub(r"<@[A-Za-z0-9_]+>", "", m.get("text", "")).strip()
+            if not clean_txt:
+                continue
+            channel_id = m.get("channel_id") or self.channel_registry.resolve_channel_id(m.get("channel", "")) or ""
+            sources.append({
+                "label": f"#{m.get('channel', 'slack')} · {m.get('user_name', 'User')} · {m.get('time_human', '')}".rstrip(" ·"),
+                "text": clean_txt[:600],
+                "url": slack_permalink(channel_id, m.get("ts", "")),
+                "kind": "slack",
+            })
+        return sources
 
     def get_channel_digest(self, channel_name_or_id: str, limit: int = 15) -> Dict[str, Any]:
         """Provides a chronological digest of recent discussions in a specific channel."""

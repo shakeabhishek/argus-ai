@@ -339,6 +339,15 @@ Your objectives:
             "description": f"Scheduled by Argus from: \"{text}\"",
         }
 
+    @staticmethod
+    def _localize_wall_clock(value: str, tz) -> str:
+        """Interpret a model-produced time as New York wall-clock time and attach the offset
+        that is correct for THAT date (EST -05:00 / EDT -04:00), ignoring any offset the
+        model guessed. Fixes events landing an hour off across DST."""
+        from datetime import datetime
+        dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        return dt.replace(tzinfo=None).replace(tzinfo=tz).isoformat()
+
     def parse_natural_language_event(self, text: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Parses natural language scheduling request into structured event data using Gemini with fallback."""
         import json
@@ -358,28 +367,43 @@ Your objectives:
                 f"Extract the event details. Return strictly valid JSON with no markdown wrapping:\n"
                 f"{{\n"
                 f'  "summary": "Short clean title of event",\n'
-                f'  "start_iso": "YYYY-MM-DDTHH:MM:SS-04:00",\n'
-                f'  "end_iso": "YYYY-MM-DDTHH:MM:SS-04:00",\n'
+                f'  "start_iso": "YYYY-MM-DDTHH:MM:SS",\n'
+                f'  "end_iso": "YYYY-MM-DDTHH:MM:SS",\n'
                 f'  "location": "",\n'
                 f'  "description": ""\n'
                 f"}}\n"
                 f"Rules:\n"
                 f"- If duration is unspecified, default to 60 minutes.\n"
                 f"- If start time is unspecified, default to 09:00:00.\n"
-                f"- ISO strings must include timezone offset '-04:00'.\n"
+                f"- ISO strings are LOCAL America/New_York wall-clock time with NO timezone offset.\n"
                 f"- 'summary' should be clean without 'schedule' or 'add to calendar' prefix."
             )
-            models = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
-            for model_name in models:
+            from src.services import openai_client
+
+            def _openai_text(model_name):
+                return openai_client.generate(prompt, max_tokens=400, json_mode=True, timeout=20)
+
+            def _gemini_text(model_name):
+                resp = self._client.models.generate_content(model=model_name, contents=prompt)
+                return resp.text if resp else ""
+
+            attempts = ([("openai", _openai_text)] if openai_client.available() else []) + (
+                [(m, _gemini_text) for m in ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]]
+                if self._client else []
+            )
+            for model_name, call in attempts:
                 try:
-                    resp = self._client.models.generate_content(model=model_name, contents=prompt)
-                    if resp and resp.text:
-                        clean_json = resp.text.strip()
+                    raw_text = call(model_name)
+                    if raw_text:
+                        clean_json = raw_text.strip()
                         if clean_json.startswith("```"):
                             clean_json = re.sub(r"^```(?:json)?\n?", "", clean_json)
                             clean_json = re.sub(r"\n?```$", "", clean_json)
                         data = json.loads(clean_json.strip())
                         if "summary" in data and "start_iso" in data:
+                            for key in ("start_iso", "end_iso"):
+                                if data.get(key):
+                                    data[key] = self._localize_wall_clock(data[key], tz)
                             return data
                 except Exception as e:
                     logger.debug(f"Gemini calendar parsing with {model_name} failed: {e}")
@@ -433,10 +457,21 @@ Your objectives:
             "calendar_name": "Argus",
         }
 
+        if created.get("status") == "failed":
+            return {
+                "agent": self.name,
+                "status": "failed",
+                "text": (
+                    f"*Not scheduled:* {summary} ({start_formatted})\n"
+                    f"{created.get('message', 'Google Calendar error.')}"
+                ),
+                "event": created,
+            }
+
         blocks = SlackCardBuilder.build_calendar_event_card(event_card_data)
         cal_link_str = f" · <{created['html_link']}|View in Google Calendar>" if created.get("html_link") else ""
         text_summary = (
-            f"✅ *Scheduled on Google Calendar:*\n"
+            f"{'✅ *Scheduled on Google Calendar:*' if created.get('status') != 'exists' else '*Already on Google Calendar:*'}\n"
             f"• *Event:* *{summary}*\n"
             f"• *Time:* {start_formatted} – {end_formatted}\n"
             f"• *Calendar:* Google Calendar (`Argus`){cal_link_str}\n"
@@ -648,7 +683,7 @@ Your objectives:
             f"SUBJECT: <concise subject line>\n"
             f"BODY:\n<email body text starting with greeting, no markdown fences>"
         )
-        raw_draft = self.generate_response(draft_prompt, context=context)
+        raw_draft = self.generate_uncited(draft_prompt, context=context)
         subj_m = re.search(r"SUBJECT:\s*(.+)", raw_draft)
         subject = args.get("subject") or (subj_m.group(1).strip() if subj_m else "Follow-up from Abhishek")
         body_text = raw_draft.split("BODY:", 1)[-1].strip() if "BODY:" in raw_draft else raw_draft.strip()

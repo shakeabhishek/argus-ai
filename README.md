@@ -1,418 +1,241 @@
-# Argus: Autonomous Multi-Agent Control Center
+# Argus
 
 <div align="center">
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white)
-![Qdrant](https://img.shields.io/badge/Vector_DB-Qdrant_v1.12-DC382D?style=flat-square&logo=qdrant&logoColor=white)
-![Docker](https://img.shields.io/badge/Container-Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
-![LangGraph](https://img.shields.io/badge/Orchestration-StateGraph_DAG-FF6F00?style=flat-square)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white)
+![OpenAI + Gemini](https://img.shields.io/badge/LLM-OpenAI_%2B_Gemini-4285F4?style=flat-square)
+![Qdrant](https://img.shields.io/badge/Vectors-Qdrant-DC382D?style=flat-square)
 ![Slack Bolt](https://img.shields.io/badge/Interface-Slack_Socket_Mode-4A154B?style=flat-square&logo=slack&logoColor=white)
-![Google Gemini](https://img.shields.io/badge/Inference-Gemini_3.8_Flash-4285F4?style=flat-square&logo=google&logoColor=white)
-![Langfuse](https://img.shields.io/badge/Observability-Langfuse_Telemetry-10B981?style=flat-square)
+![Docker](https://img.shields.io/badge/Runs_on-Docker_Compose-2496ED?style=flat-square&logo=docker&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-**An event-driven, production-grade AI control plane orchestrating specialized agent swarms over Slack Socket Mode & Mission Control.**  
-*Engineered with cyclical state machines, durable ACID checkpointing, hybrid Qdrant RAG, Playwright browser automation, Langfuse telemetry, and human-in-the-loop Slack Block Kit controls.*
+**A hundred-eyed chief of staff for grad school.**
+Argus watches your courses, inbox, calendar, job search and research feeds, and reports into one Slack workspace.
+It answers from your own files and cites the source of every answer. Nothing leaves your accounts without your click.
 
-[Feature Suite](#-feature-suite) • [Architecture](#-system-architecture) • [State Machine & DAG](#-cyclical-stategraph--dag-engine) • [Vector Memory (Qdrant)](#-tiered-memory--vector-retrieval-qdrant) • [Mission Control & APIs](#-mission-control-web-dashboard) • [Quickstart](#-quickstart--deployment)
+[What it can do](#what-argus-can-do) · [Architecture](#architecture) · [Cited answers](#how-a-question-becomes-a-cited-answer) · [Ingestion](#document-ingestion) · [Approvals](#human-in-the-loop) · [Run it](#running-argus)
 
 </div>
 
 ---
 
-## Executive Summary
+## What Argus can do
 
-**Argus** is an autonomous personal AI operating system built from the ground up for high-throughput task triage, technical research aggregation, and automated outreach pipelines.
+Argus is a set of specialist agents behind one router, the **Chief of Staff**. You talk to it in Slack (channels, DMs, threads, file uploads, voice notes). It also runs on a schedule, so the useful things show up before you ask.
 
-Unlike naive prompt wrappers or monolithic chatbots, Argus enforces:
-1. **Context Isolation**: Independent domain agents (AI Research Scout, Academic Co-Pilot, Career Pipeline, Systems Mentor) operate in isolated scopes to prevent context pollution and token bloat.
-2. **Deterministic State Transitions**: Built upon a **LangGraph-style Cyclical Directed Acyclic Graph (DAG)** with deterministic routing, eliminating open-loop hallucination spirals.
-3. **Durable Human-in-the-Loop (HITL) Checkpointing**: Irreversible actions (cold email dispatch, LinkedIn messaging) trigger state interrupts that persist to SQLite, allowing asynchronous multi-hour review via Slack interactive buttons.
-4. **Unified Hybrid Retrieval (Dense + Sparse)**: Real-time research ingestion from arXiv and technical journals auto-vectorized into a containerized **Qdrant** cluster with metadata payload indexing.
+### Academic co-pilot · `#academic-copilot`
 
----
+| Ask it | What happens |
+| :--- | :--- |
+| *"What's the difference between minimax and expectimax?"* | Answers from **your own course materials** and cites each claim: `[1] COMSW 4701 · lecture-07.pdf · Slide 18`. If your files don't cover it, it says so. |
+| *"Build a cheat sheet for COMS 4701 Exam 3"* | A cited cheat sheet (concepts, formulas, comparison tables, exam traps) as a downloadable PDF. |
+| *"Quiz me on lectures 1–5"* / *"mock quiz, 10 questions"* | Practice questions with an answer key, an Anki deck (`.tsv`), or an interactive HTML quiz served at `localhost:8000/quizzes/…`. |
+| *"Solve assignment 1"* | **Never auto-solves.** It shows a confirmation card first. Only after **Solve & Generate Document** does it produce a cited worked solution (PDF / MD / HTML). |
+| *"Prep me for class"* | A 3-minute pre-class brief: reading takeaways, frameworks, cold-call talking points. These also post automatically about 12 hours before each class. |
+| *"What's due this week?"* | Deadlines from CourseWorks, Gradescope and the syllabus, filtered to `today` / `tomorrow` / `this week` / `next week`. |
+| *"sync courseworks"*, *"sync gradescope"*, *"sync ed"* | Pulls new files, assignments and events. Gradescope and Ed go through a Playwright browser you can watch over noVNC. |
+| Drop a screenshot, PDF, Word, PowerPoint or Excel file in a thread | Reads it and answers in context, alongside your course materials. |
 
-## 🚀 Feature Suite
+### Calendar and inbox · `#calendar-inbox`
 
-### 1. Academic & Finals Superpowers (`AcademicAgent` + `argus-browser`)
-- **CourseWorks Full Sync + Gradescope & Ed Discussion Scraping**: Syncs syllabi, lecture slides, assignments, and readings across all enrolled Columbia CourseWorks courses, plus Playwright-powered scraping of **Gradescope** deadlines and **Ed Discussion** TA clarifications (`sync gradescope`, `sync ed`).
-- **Exam Cheat-Sheet PDF & Markdown Generator**: Ask *"Build a cheat sheet for COMS 4701 Exam 3"* or *"Formula sheet for FP&A"* — compiles high-yield concepts, LaTeX formulas, and comparison tables from Qdrant, renders a downloadable multi-page `.pdf`, and uploads it directly into your Slack thread.
-- **Button-Gated Assignment Solver (`[Solve & Generate Document]`)**: Asking Argus to solve an assignment (e.g., *"solve assignment 1"*) NEVER auto-solves—it presents an explicit Slack confirmation card. Only after clicking **`[Solve & Generate Document]`** does Argus produce a full step-by-step worked solution exported as downloadable `.pdf`, `.md`, and printable `.html` documents returned straight in-thread and at `/exports/<filename>`.
-- **Interactive HTML Mock Quiz Generator (with Shareable Link)**: Ask *"Generate a mock quiz for lectures 1-5 for 10 questions with solutions"* — targets those exact lecture/handout files in Qdrant, builds a self-contained dark-mode interactive quiz app (live grading, progress bar, per-question solution & slide-citation toggles, print-to-PDF), serves it at **`http://localhost:8000/quizzes/<file>.html`**, and returns the clickable link + standalone HTML attachment in Slack (plus Anki `.tsv` flashcard decks via *"quiz me / flashcards"*).
-- **Automated Pre-Class Prep Briefs**: Scheduled every 3 hours (and on demand via *"prep me for class"*), auto-posts a 3-minute briefing ~12 hours before each upcoming class with core reading takeaways, key frameworks, and 3 cold-call talking points.
-- **Inline Slack File & Screenshot Analysis**: Drop problem screenshots (`.png`/`.jpg`), PDF case studies, or Excel models (`.xlsx`/`.csv`) directly into `#academic-qna` or any thread — Argus downloads, parses, and analyzes them inline with Gemini Vision + course context.
-- **Rich Visual Rendering & Live Agent Steps**: Automatically renders ` ```latex ` equations as crisp 200-DPI PNGs, ` ```mermaid ` diagrams via `mermaid.ink`, Markdown pipe tables as aligned monospace blocks, and real-time behind-the-scenes Slack status updates (`assistant.threads.setStatus`).
+- **Morning briefing (08:00):** today's classes, what's due, open to-dos and inbox highlights.
+- **Inbox triage:** important emails arrive with a drafted reply and **Approve & Send** / **Snooze 24h** / **Mark read & archive** buttons.
+- **Study blocks:** *"propose study blocks"* finds free 90-minute gaps before your deadlines. **Book** puts them on a dedicated Argus Google Calendar.
+- **Meeting dossiers:** about 30 minutes before a non-class meeting, it sends a one-page brief built from your past email threads with the attendees.
+- **Natural-language scheduling:** *"Coffee with Priya Thursday 3pm"* becomes a correctly time-zoned calendar event. Office Hours are never treated as blockers.
 
-### 2. Calendar, Gmail & Execution Autopilot (`CommsCalendarAgent`)
-- **Zero-Trust Outbound Approval Gate (`approved_by_user=True` Required)**: Every outbound email or outreach message is structurally locked inside `GoogleWorkspaceClient.send_email()` behind an explicit human-in-the-loop gate—nothing ever leaves Gmail or outreach pipelines until you click **`[Approve & Send Email]`** / **`[Approve & Send]`** in Slack.
-- **Interactive Slack Inbox Triage Desk**: High-priority emails in `#calendar-inbox` include drafted replies and interactive Block Kit buttons: **`[Approve & Send Draft]`**, **`[Snooze 24h]`**, and **`[Mark Read & Archive]`** (persisted via `data/pending_actions.json`).
-- **Smart Deep-Work & Study Timeblocking**: Ask *"Propose study blocks"* or trigger from Mission Control — scans open 90-minute gaps on Google Calendar ahead of upcoming deliverables and presents interactive **`[Book Block]`** / **`[Skip]`** Slack cards.
-- **Auto Meeting & Coffee-Chat Prep Dossiers**: Runs every 15 minutes (and on demand via *"meeting dossier"*), automatically pulling prior Gmail threads with attendees ~30 minutes before non-class meetings and posting a 1-page briefing with talking points.
-- **Timeframe-Aware Deadlines & Zero-Clutter Calendar Sync**: Asking *"what assignments are due for today?"* filters strictly to today's `America/New_York` date window (supporting `today`, `tomorrow`, `this week`, `next week`, `all deadlines`), while strictly filtering out TA Office Hours (`OH`) from calendar blockers.
+### Career pipeline · `#career-outreach`
 
-### 3. Career & Recruiting Command Center (`CareerOutreachAgent`)
-- **URL-to-Tailored Application & Resume Diff**: Paste any job posting URL or JD into `#career-outreach` — Argus scrapes the role, scores fit (`X/10`), highlights keyword gaps, drafts 3 tailored resume bullet diffs + a hiring-manager cold outreach message, and auto-logs the role into `data/career_outreach_tracker.xlsx`.
-- **Gmail Recruiting Pipeline Sync**: Ask *"sync recruiting emails"* — scans Gmail for interview invites, OAs, recruiter replies, and rejections, classifies pipeline stages, and highlights stale outreach needing a 5-day follow-up nudge.
-- **Company & AI Systems Interview Simulator**: Ask *"Interview prep for [Company]"* — combines recent research context from Qdrant (`AIRadar`) with AI infrastructure architecture questions and staff-level rubric grading.
+- **Paste a job URL or description:** you get a fit score, keyword gaps, three tailored resume bullets and a hiring-manager outreach draft. The role is logged to an Excel tracker.
+- *"Sync recruiting emails"*: classifies interview invites, online assessments (OAs), recruiter replies and rejections, and flags outreach that needs a follow-up.
+- *"Interview prep for [company]"*: likely systems questions with a grading rubric.
+- Outreach drafts wait for **Approve (Mark Sent)**. Argus tracks the pipeline; you send the message.
 
-### 4. Observability, Fast Failover & Unified Health Watchdog (`BaseAgent` + Langfuse)
-- **Fast Single-Attempt Gemini Parallel Failover**: Uses `HttpRetryOptions(attempts=1)` with a 90s cooldown cache on `503`/`429` models and parallel racing across backup Gemini Flash/Flash-Lite pools so transient AI Studio demand spikes resolve in ~3–10 seconds instead of stalling.
-- **Langfuse Telemetry + Slack `👍` / `👎` Feedback**: Instruments every LLM generation with latency, model, failover status, and RAG citation count (`data/traces.jsonl` + asynchronous Langfuse HTTP Ingestion API on `:3100`). Responses include compact **`👍 Helpful`** / **`👎 Needs Work`** Slack buttons that log scores directly into Langfuse and Mission Control.
-- **Unified Health & Credential Watchdog**: Monitors **CourseWorks API**, **Google Workspace OAuth**, **Qdrant**, **PostgreSQL**, **Playwright Browser**, and **Gemini LLM** every 6 hours (or via `health` / `status` in Slack) and posts immediate rate-limited Slack alerts if any token returns `401`/`403` or a service degrades.
+### AI Radar · `#ai-radar`
 
-### 5. Cross-Agent Workflows, Voice Capture & Mission Control UI
-- **Multi-Agent Collaboration Chains (`ChiefOfStaff.run_multi_agent_chain`)**:
-  - *Research-to-Portfolio-to-LinkedIn*: *"Take today's top inference paper, tie it to my Triton project, and draft a LinkedIn post"* (`AIRadar` → `ProjectMentor` → `LinkedInContent`).
-  - *Unified Tomorrow Executive Brief*: *"Prep me for tomorrow"* (`AcademicAgent` + `CommsCalendarAgent` + `CareerOutreachAgent`).
-- **Voice-Note Quick Capture**: Upload an audio clip (`.m4a`, `.mp3`, `.wav`, `.ogg`, `.webm`) in Slack DM or any thread — Argus transcribes it natively with Gemini multimodal audio and routes the spoken intent straight into Todos, Calendar, Rules, or Q&A.
-- **Minimalist Native-Table Slack Widgets & `#argus-logs` Routing**: Replaces verbose text/emoji dumps with color-coded Slack Block Kit `table` widgets (`Due Today`, `Upcoming`, `Schedule`, `System Health`, `Action Items`) with shortened course labels. All operational logs (CourseWorks scrapes, Google Calendar syncs, Slack memory backfill, health watchdog heartbeats, auth alerts) route cleanly to `#argus-logs` (`src/gateway/slack_logger.py`) so primary channels stay uncluttered.
-- **Interactive Mission Control Web Dashboard (`http://localhost:8000`)**: Live Health Watchdog lights, one-click manual cron triggers, searchable Qdrant Course Document Inspector with single-course **Re-Index**, live LLM Telemetry & Slack Feedback panel (with direct Langfuse link), and an inline Operational Rules (`LEARNINGS`) editor.
+- Every third day at 09:00 it posts a digest of new arXiv papers (cs.DC, cs.AR, cs.LG, cs.AI), GitHub releases and Hacker News threads.
+- Questions in the channel are answered **from indexed papers, with links**.
 
----
+### Project mentor and LinkedIn content
 
-## 🏗️ System Architecture
+- Guidance on AI-systems projects, plus LinkedIn post drafts. These can be chained: *"take today's top inference paper, tie it to my Triton project, draft a post"* runs AI Radar → Project mentor → LinkedIn content. Drafts carry no source footer.
 
-```mermaid
-flowchart TD
-    subgraph ClientLayer ["Client & Interface Layer"]
-        Slack["Slack Client (Desktop / Mobile)"]
-        CLI["Argus Terminal CLI (main.py)"]
-    end
+### Memory and rules
 
-    subgraph GatewayLayer ["Gateway & Ingestion Layer"]
-        SocketGateway["Slack Bolt Socket Mode Gateway<br/>(WebSocket / Zero-Port Forwarding)"]
-        BlockKit["Block Kit UI Engine<br/>(Interactive Approval Cards)"]
-    end
+- **Slack memory:** every channel is indexed every 30 minutes. Relevant messages from other channels are cited with permalinks.
+- **Profile and rules:** *"remember that…"* and *"from now on…"* become persistent facts and rules (`LEARNINGS.md`). You can edit them in the dashboard.
+- **To-dos:** captured from Slack messages, voice notes and CourseWorks, and listed in briefings and the dashboard.
 
-    subgraph OrchestrationLayer ["Control Plane (Chief of Staff)"]
-        StateGraph["ArgusStateGraph Engine<br/>(Typed ArgusState)"]
-        TriageNode["Intent & Channel Triage Node"]
-        Checkpointer[("SQLite ACID Checkpointer<br/>(argus_state_graph.db)")]
-    end
+### Mission Control · `localhost:8000`
 
-    subgraph Specialists ["Specialist Worker Swarm"]
-        Radar["AIRadarAgent<br/>(arXiv, Journals, Systems)"]
-        Career["CareerOutreachAgent<br/>(Apollo, LinkedIn, Excel)"]
-        Academic["AcademicAgent<br/>(Syllabi, Coursework RAG)"]
-        Comms["CommsCalendarAgent<br/>(Agenda & Inbox Triage)"]
-        Mentor["ProjectMentorAgent<br/>(AI Infra Architecture)"]
-        Content["LinkedInContentAgent<br/>(Technical Thought Leadership)"]
-    end
+A local dashboard with:
 
-    subgraph StorageLayer ["Persistence & Vector Engine"]
-        Qdrant[("Qdrant Vector DB<br/>(HNSW Cosine Index / Port 6333)")]
-        ExcelStore[("Excel Pipeline Tracker<br/>(career_outreach_tracker.xlsx)")]
-        ArxivAPI["arXiv REST / Atom API<br/>(cs.DC, cs.AR, cs.LG, cs.AI)"]
-    end
+- health lights for CourseWorks, Google OAuth, Qdrant, Postgres, the browser and Gemini
+- one-click job triggers
+- a searchable document inspector with per-course re-index
+- LLM telemetry with Helpful / Needs work feedback
+- a rules editor
 
-    Slack <--> SocketGateway
-    CLI <--> StateGraph
-    SocketGateway <--> BlockKit
-    SocketGateway <--> StateGraph
+> The dashboard has no authentication. Keep port 8000 on a trusted machine or network.
 
-    StateGraph <--> TriageNode
-    StateGraph <--> Checkpointer
-    TriageNode --> Specialists
+### What runs on its own
 
-    Radar <--> ArxivAPI
-    Radar --> Qdrant
-    Career <--> ExcelStore
-    Specialists --> StateGraph
-    StateGraph --> Qdrant
-```
-
----
-
-## 🔄 Cyclical StateGraph & DAG Engine
-
-Argus replaces unstructured LLM loops with a deterministic, typed state machine implemented in `src/orchestrator/state_graph.py`.
-
-### State Lifecycle & Interrupt Mechanism
-
-```mermaid
-stateDiagram-v2
-    [*] --> TriageNode: User Query Received
-    TriageNode --> SpecialistNode: Channel / Intent Match
-
-    state SpecialistNode {
-        [*] --> ExecuteSpecialist
-        ExecuteSpecialist --> EvaluateActionRisk
-    }
-
-    EvaluateActionRisk --> HumanApprovalNode: High-Stakes Action (Outreach / Comms)
-    EvaluateActionRisk --> QdrantMemoryNode: Low-Risk / Read-Only Query
-
-    state HumanApprovalNode {
-        [*] --> PauseExecution
-        PauseExecution --> CheckpointToSQLite: Save Session State
-        CheckpointToSQLite --> WaitForSlackAction: Push Block Kit Card
-        WaitForSlackAction --> ResumeExecution: User clicks [Approve / Skip]
-    }
-
-    ResumeExecution --> QdrantMemoryNode: Execute Action & Finalize
-    QdrantMemoryNode --> Complete: Auto-Embed Query + Response
-    Complete --> [*]
-```
-
-### Typed State Schema (`ArgusState`)
-```python
-@dataclass
-class ArgusState:
-    session_id: str = field(default_factory=lambda: str(uuid.uuid4()))
-    user_query: str = ""
-    channel: str = "general"
-    active_domain: str = "general"
-    agent_output: Dict[str, Any] = field(default_factory=dict)
-    pending_action: Optional[Dict[str, Any]] = None
-    approval_status: str = "NONE"      # 'NONE' | 'PENDING' | 'APPROVED' | 'SKIPPED'
-    status: str = "running"            # 'running' | 'interrupted_for_approval' | 'completed'
-    timestamp: str = field(default_factory=lambda: datetime.now().isoformat())
-```
-
-### Durability & Checkpoint Recovery
-* **Crash-Resilience**: When a task triggers an approval gate, the state is serialized to `data/argus_state_graph.db` with an atomic transaction.
-* **Asynchronous Resumption**: If the bot is restarted while an approval is pending, the state reloads cleanly on click via `resume_after_approval(session_id, action="approve")`.
-
----
-
-## 🧠 Tiered Memory & Vector Retrieval (Qdrant)
-
-Argus utilizes a multi-tier memory architecture to balance access speed, relational structure, and semantic recall:
-
-```mermaid
-flowchart LR
-    subgraph MemoryHierarchy ["Argus Memory Hierarchy"]
-        direction TB
-        L1["L1: Ephemeral Working Memory<br/>(Slack thread context, active state)"]
-        L2["L2: Structured Relational Store<br/>(SQLite checkpoints, Excel pipeline tracker)"]
-        L3["L3: Dense Vector Semantic Corpus<br/>(Qdrant HNSW vector index, payload filters)"]
-    end
-```
-
-### Qdrant Vector Engine Specifications
-* **Index Topology**: Hierarchical Navigable Small World (**HNSW**) graph index ($M = 16$, $ef\_construct = 100$).
-* **Distance Metric**: **Cosine Similarity** ($\cos(\theta) = \frac{\mathbf{u} \cdot \mathbf{v}}{\|\mathbf{u}\|\|\mathbf{v}\|}$).
-* **Dimensionality**: $384$-dimensional normalized dense vectors.
-* **Payload Indexing**: Dedicated keyword indices on `domain`, `category`, and `published_date` ensure pre-filtering without pruning recall before the nearest-neighbor search.
-* **Web UI Dashboard**: Live at `http://localhost:6333/dashboard` for visual vector exploration and query testing.
-
-```python
-# Semantic search with domain pre-filtering
-results = vector_store.search(
-    query="KV cache paging memory management",
-    domain="research_paper",
-    limit=5
-)
-```
-
----
-
-## 📄 Automated Research Paper Pipeline
-
-The **`AIRadarAgent`** and **`PaperScanner`** (`src/services/paper_scanner.py`) continuously monitor cutting-edge research across 4 primary computer science fields:
-
-| Category Code | Domain | Systems Focus |
+| When | Job | Posts to |
 | :--- | :--- | :--- |
-| **`cs.DC`** | Distributed & Cluster Computing | Distributed training (FSDP, Megatron), vLLM / SGLang inference clusters, KV offload. |
-| **`cs.AR`** | Hardware Architecture | GPU memory hierarchies (HBM3e, SRAM), custom Triton/CUDA kernels, tensor cores. |
-| **`cs.LG`** | Machine Learning | Optimization algorithms, quantization (FP8, INT4, AWQ), model architectures. |
-| **`cs.AI`** | Artificial Intelligence | Long-context distillation, speculative decoding, agentic reasoning models. |
+| 08:00 daily | Morning briefing | `#calendar-inbox`, `#academic-copilot` |
+| 15:00 daily | Deadline scan: due items, follow-ups, pending to-dos | `#academic-copilot` |
+| 09:00 every 3rd day | AI Radar newsletter | `#ai-radar` |
+| every 15 min | Meeting dossier check (fires about 30 min before a meeting) | `#calendar-inbox` |
+| every 30 min | Slack memory backfill | silent |
+| every 3 h | Pre-class brief check (about 12 h before class) | `#academic-copilot` |
+| every 6 h | CourseWorks sync and calendar events | `#argus-logs` |
+| every 6 h | Health watchdog (alerts only on failure) | `#argus-logs` |
 
-### Ingestion Algorithm
-```
-1. Fetch XML/Atom feed from http://export.arxiv.org/api/query
-2. Parse XML DOM ➔ Extract arxiv_id, Title, Summary, Authors, Categories, PDF URL
-3. Query Qdrant with MD5(arxiv_id) ➔ O(1) existence check (Deduplication)
-4. IF NOT exists:
-     Vectorize [Title + Summary] ➔ 384-d normalized vector
-     Upsert point to Qdrant collection `argus_corpus` with payload metadata
-```
+Each job has a run-once guard: a slow run never overlaps itself, and a daily job posts once a day. A failed run is retried at the next tick, not skipped until tomorrow.
 
 ---
 
-## 🎯 Human-in-the-Loop Career Outreach & Excel Tracker
+## Architecture
 
-To protect professional credibility, cold outreach generation uses a strict **Human-in-the-Loop (HITL)** protocol:
+![Argus architecture: triggers, entry points, the Chief of Staff router, six specialist agents and shared services](docs/diagrams/architecture.svg)
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User as Engineer / User
-    participant Slack as Slack Channel (#career-outreach)
-    participant Core as Argus StateGraph
-    participant DB as SQLite Checkpointer
-    participant Excel as Excel Tracker (.xlsx)
+- **Triggers → Entry.** Slack events arrive over Socket Mode, with no public port. Each message is *claimed once*, so Slack retries can't produce duplicate answers. A thread poller follows threads Argus is part of. Scheduled jobs and dashboard buttons enter the same way.
+- **Router.** The Chief of Staff triages by channel and intent. When that isn't enough, an LLM tool planner picks the action. Long-running approvals (outreach) are held in a small LangGraph state graph, so a click hours later resumes the right run.
+- **Agents.** Each specialist has its own prompt and tools. All of them share one `BaseAgent` that handles model failover, citations and telemetry.
+- **Services.** Only generation goes to a hosted model (OpenAI first, then Gemini). Embeddings run locally (fastembed), so indexing costs no API quota.
 
-    User->>Slack: "Draft outreach to VP of Infra at Scale AI"
-    Slack->>Core: Dispatches event
-    Core->>Core: Generates tailored 90-word cold message
-    Core->>Excel: Logs row with Status = 'DRAFT'
-    Core->>DB: Checkpoints state (Status = 'interrupted_for_approval')
-    Core->>Slack: Renders Block Kit Card with [Approve & Send] [Edit] [Skip]
-    Note over User,Slack: Multi-hour pause while user reviews on mobile
-    User->>Slack: Clicks [✅ Approve & Send]
-    Slack->>Core: Dispatches interactive block_action event
-    Core->>DB: Reloads checkpoint by session_id
-    Core->>Excel: Updates Status = 'SENT', logs Date Sent, calculates Follow-up (+5d)
-    Core->>Slack: Confirms: "Outreach approved & tracked in Excel"
-```
+### How a question becomes a cited answer
 
----
+![Eight steps from a Slack message to a reply that lists its sources](docs/diagrams/answer-path.svg)
 
-## 🌐 Mission Control Web Dashboard
+Retrieved chunks and relevant Slack messages are handed to the model as numbered **SOURCES** and cited inline as `[n]`. The model's own reference list is stripped. Argus then builds the footer **in code**, from the sources the answer actually cites, each with its course, file and page (or a Slack permalink). Uncited retrievals are left out. Drafts that leave Argus (emails, LinkedIn posts) and JSON outputs carry no footer. The mechanism lives in [`src/utils/citations.py`](src/utils/citations.py).
 
-Argus serves an interactive real-time Control Plane at **`http://localhost:8000`** (`src/gateway/web_server.py`) alongside Langfuse at **`http://localhost:3100`** and Playwright noVNC live peep-in at **`http://localhost:6080/vnc.html`**:
+### Document ingestion
 
-| Endpoint | Method | Purpose |
+![Every course document type is extracted, chunked, embedded locally and indexed in Qdrant](docs/diagrams/ingestion.svg)
+
+| Format | Extracted as | Citation locator |
 | :--- | :--- | :--- |
-| `/api/todos` | `GET` | Unified CourseWorks, Gmail & personal task board with P0/P1/P2 stats |
-| `/api/health-watchdog` | `GET` | Live credential & service health checks (CourseWorks, Google OAuth, Qdrant, Postgres, Browser, Gemini) |
-| `/api/telemetry` | `GET` | Recent LLM latency, failover rate, model usage breakdown, and Slack 👍/👎 feedback metrics |
-| `/api/qdrant/documents` | `GET` | Searchable course-grouped inventory of all indexed PDFs, slides, and markdown chunks |
-| `/api/qdrant/reindex` | `POST` | Incremental or targeted single-course Qdrant re-indexing |
-| `/api/cron/run` | `POST` | On-demand triggers (`courseworks_sync`, `recruiting_sync`, `study_blocks`, `reindex_qdrant`) |
-| `/api/learnings` | `GET` / `POST` | Inspect and add persistent operational rules (`LEARNINGS.md` / `learnings.json`) |
-| `/quizzes/<file>.html` | `GET` | Serves interactive dark-mode HTML mock quizzes generated by `AcademicAgent` |
-| `/exports/<file>` | `GET` | Serves generated exam cheat sheets, Anki decks, and confirmed assignment solution PDFs/HTML |
+| PDF | text per page, plus slide images for vision answers | `Slide 12` |
+| Word `.docx` / `.doc` | sections by heading, tables as rows (`.doc` via antiword) | `§ Problem 2` |
+| PowerPoint `.pptx` | slide text, tables and speaker notes | `Slide 4` |
+| Excel `.xlsx` `.xls`, `.csv` `.tsv` | each sheet as a table; numeric datasets summarised as columns plus preview rows | `Sheet Budget` |
+| Images `.png` `.jpg` `.heic` `.gif` … | OCR with tesseract (photos without text are skipped) | `Image text (OCR)` |
+| Jupyter `.ipynb` | markdown, code and text outputs | `Notebook` |
+| `.md` `.txt` `.py` `.tex` `.json` … | plain text | `Document` |
+| HTML, RTF | readable text | `Page` |
+| `.zip` | every supported file inside | `hw3/Displayer.py · Document` |
+
+Audio, video and CAD files are skipped and reported. Ingestion is incremental: a file is re-read only when its hash changes, and a half-indexed file is retried on the next scan. See [`src/services/document_extractors.py`](src/services/document_extractors.py) and [`src/services/academic_ingestor.py`](src/services/academic_ingestor.py).
+
+### Human in the loop
+
+![Approve-once state machine for outbound actions](docs/diagrams/approvals.svg)
+
+Every button claims its action atomically before acting ([`src/services/pending_actions.py`](src/services/pending_actions.py)):
+
+- A double click, or a click from a second device, gets *"Already handled"*.
+- A failed send goes back to pending and says plainly that nothing was sent.
+- Email can only be sent from an approval click. Nothing reports a "simulated" send as if it were real.
+
+### Which model answers
+
+![OpenAI first under a spending cap, then Gemini, then three Gemini fallbacks raced in parallel](docs/diagrams/failover.svg)
+
+- **OpenAI first.** With `OPENAI_API_KEY` set, every answer, tool-planning step and rule check goes to a small model (`gpt-4o-mini` by default) under a hard cap. Spend is priced from the API's own token counts and kept in `data/openai_spend.json`: $0.30 a day and $9 in total by default.
+- **Gemini on any OpenAI problem.** An error, a 429 or a reached budget hands the call to `gemini-3.8-flash`. If that fails, three Gemini fallbacks race with the same prompt and images.
+- **Benching.** A provider that says *"retry in 3h36m"* (or sends `Retry-After`) is benched for exactly that long, capped at 6 h. A rejected OpenAI key or exhausted credit benches OpenAI for 6 h, so a dead key costs one fast failure instead of one per message.
+- **Total outage.** If every model fails, Argus says it couldn't answer and why, and notes when the OpenAI budget was the reason. Course questions still get the raw retrieved excerpts. It never returns a canned answer.
 
 ---
 
-## 🐳 Infrastructure & Deployment
+## Running Argus
 
-Argus runs as a multi-container stack via `docker-compose.yml`:
+### Containers
 
-* **`argus-core`**: Python 3.11 daemon running Slack Socket Mode, Mission Control (`:8000`), LangGraph StateGraph, and APScheduler (8 automated jobs including morning briefings, CourseWorks sync, pre-class prep briefs, meeting dossiers, AI Radar, and Health Watchdog).
-* **`argus-qdrant`**: Official `qdrant/qdrant:latest` vector database (`:6333` dashboard, `:6334` gRPC) mounted to `./data/qdrant_storage`.
-* **`argus-postgres`**: `postgres:15-alpine` relational state store (`:5432`).
-* **`argus-browser`**: Dedicated Playwright browser sidecar (`:3000` WebSocket, `:6080` noVNC live peep-in) for Gradescope, Ed Discussion, job board scraping, and authenticated web tasks.
-* **Langfuse Stack** *(optional, `:3100`)*: Self-hosted LLM observability UI wired via `LANGFUSE_HOST`, `LANGFUSE_PUBLIC_KEY`, and `LANGFUSE_SECRET_KEY`.
+| Service | Port | Role |
+| :--- | :--- | :--- |
+| `argus-core` | `8000` | Slack bot, scheduler, agents, Mission Control |
+| `argus-qdrant` | `6333` / `6334` | Vector index (`QDRANT_COLLECTION`, default `argus_corpus`) |
+| `argus-postgres` | `5432` | To-do records |
+| `argus-browser` | `3000`, `6080` | Playwright server; watch it live at `localhost:6080/vnc.html` |
 
----
+`argus-core` mounts `./src`, `./data` and your course folder. The image adds `antiword` and `tesseract-ocr` for `.doc` and image ingestion.
 
-## 🚀 Quickstart & Deployment
-
-### 1. Clone & Set Up Environment
-
-```bash
-git clone https://github.com/shakeabhishek/argus-ai.git
-cd argus-ai
-
-# Create virtual environment
-python3 -m venv .venv
-source .venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-```
-
-### 2. Configure Credentials (`.env`)
+### 1. Configure
 
 ```bash
 cp .env.example .env
 ```
-Fill in the following:
-* `SLACK_BOT_TOKEN`: `xoxb-...` *(OAuth Bot token with `chat:write`, `channels:history`, `im:history`, `app_mentions:read`)*
-* `SLACK_APP_TOKEN`: `xapp-...` *(Socket Mode token with `connections:write`)*
-* `GEMINI_API_KEY`: Google AI Studio API key *(Optional for local dry-run mode)*
 
-### 3. Launching Argus
+| Variable | Needed for |
+| :--- | :--- |
+| `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | Slack (Socket Mode app) |
+| `OPENAI_API_KEY`, optional `OPENAI_MODEL` | Primary model. Optional: without it, Gemini answers everything. |
+| `OPENAI_DAILY_BUDGET_USD`, `OPENAI_TOTAL_BUDGET_USD`, `OPENAI_PRICE_IN_PER_M`, `OPENAI_PRICE_OUT_PER_M` | Spending cap and the per-token prices it is computed from (defaults: $0.30/day, $9 total, gpt-4o-mini prices) |
+| `GEMINI_API_KEY`, optional `GEMINI_MODEL` | Fallback model, or the only model without OpenAI |
+| `COURSEWORKS_API_TOKEN`, `COURSEWORKS_BASE_URL` (or `CANVAS_API_TOKEN`) | Course files, assignments, events |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` + `credentials.json` / `token.json` | Gmail and Calendar (`python scripts/setup_google_auth.py`) |
+| `ACADEMIC_DOCS_DIR` | Where course files live inside the container |
+| `QDRANT_COLLECTION` | Which vector collection to read and write |
+| `APOLLO_API_KEY` (optional) | Lead search for outreach. Without it, Argus says it has no leads instead of inventing any. |
+| `SLACK_CHANNEL_*`, `USER_TIMEZONE` | Channel names and time zone (default `America/New_York`) |
 
-#### Development Mode (Local Python + Containerized Qdrant)
+In `docker-compose.yml`, point the course-folder volume of `argus-core` at your own documents folder.
+
+### 2. Start
+
 ```bash
-# 1. Start Qdrant
-docker compose up -d qdrant
-
-# 2. Launch Argus Interactive CLI
-python3 main.py --cli
-
-# 3. Or launch the Slack Socket Mode Daemon
-python3 main.py
-```
-
-#### Production Daemon Mode (Full Container Stack)
-```bash
-docker compose up -d
+docker compose up -d --build
 docker compose logs -f argus-core
 ```
 
----
+For local development, run `python3 main.py --cli` (terminal chat) or `python3 main.py` (Slack daemon) against a running `qdrant` container.
 
-## 🧪 Verification & Automated Testing
+### 3. First index
 
-Argus includes comprehensive unit tests verifying the vector engine, state graphs, and lifecycle operations:
+The first scan embeds every course file locally. This takes a while on a large folder, and later scans only touch changed files. To start it, trigger **Re-index** in Mission Control or wait for the 6-hourly sync.
+
+### Tests
 
 ```bash
 python3 -m unittest discover tests
 ```
 
-### Test Suite Coverage
-```
-Ran 7 tests in 0.215s
+> **Note:** Several tests use the real `data/` directory and call OpenAI or Gemini when `OPENAI_API_KEY` or `GEMINI_API_KEY` is set. Run them with a throwaway `.env` (no API keys, scratch `QDRANT_COLLECTION`), or they will spend your credit and quota and write to live state.
 
-[PASS] test_end_to_end_radar_flow            (Triage -> arXiv Fetch -> Memory Index)
-[PASS] test_human_approval_interrupt_resume  (StateGraph Interrupt -> SQLite -> Resume)
-[PASS] test_vector_store_indexing_and_search (Qdrant Point Upsert -> Cosine Search)
-[PASS] test_excel_tracker_lifecycle          (Row Insert -> Status SENT -> Follow-up Calc)
-[PASS] test_orchestrator_channel_routing     (Channel isolation across 5 channels)
-[PASS] test_orchestrator_intent_routing      (Zero-shot keyword triage to specialists)
-[PASS] test_card_builder                     (Slack Block Kit JSON generation)
+---
+
+## Repository layout
+
+```
+argus/
+├── main.py                      # entrypoint: Slack daemon or --cli
+├── config.py                    # environment and paths
+├── docker-compose.yml, Dockerfile
+├── docs/diagrams/               # README diagrams (SVG) + build_diagrams.py to regenerate them
+└── src/
+    ├── gateway/                 # slack_app (events, buttons, thread poller), ui_cards, slack_formatter, web_server (:8000)
+    ├── orchestrator/            # chief_of_staff (router, planner, multi-agent chains), state_graph (approvals)
+    ├── agents/                  # base (failover, citations, telemetry), academic, comms_calendar,
+    │                            # career_outreach, ai_radar, project_mentor, linkedin_content
+    ├── services/                # academic_ingestor, document_extractors, courseworks_client, canvas_client,
+    │                            # google_workspace, gradescope_ed_sync, paper_scanner, hn/news/github scanners,
+    │                            # pending_actions, todo_manager, health_watchdog, observability
+    ├── memory/                  # vector_store (Qdrant + fastembed), slack_memory, user_memory, learnings
+    ├── scheduler/cron_runner.py # the 8 scheduled jobs and their run-once guards
+    ├── storage/                 # excel_tracker (outreach pipeline), db (Postgres to-dos)
+    └── utils/                   # citations, event_filters (Office Hours), formatting helpers
+```
+
+To regenerate the diagrams after changing the architecture:
+
+```bash
+python3 docs/diagrams/build_diagrams.py
 ```
 
 ---
 
-## 📂 Repository Structure
+## License
 
-```
-argus-ai/
-├── docker-compose.yml          # Container orchestration (Qdrant + Argus Core)
-├── Dockerfile                  # Production multi-stage Python 3.11 image
-├── requirements.txt            # Locked dependencies (Qdrant, Slack Bolt, APScheduler)
-├── PROJECT_STATE.md            # Cross-session ground-truth file for agy CLI & IDE
-├── README.md                   # Technical system architecture documentation
-├── config.py                   # Centralized configuration & environment loader
-├── main.py                     # Entrypoint (CLI interactive mode & Slack Socket Mode)
-│
-├── src/
-│   ├── orchestrator/
-│   │   ├── chief_of_staff.py   # Multi-agent coordinator & cross-agent collaboration chains
-│   │   └── state_graph.py      # LangGraph cyclical StateGraph & SQLite checkpointer
-│   ├── memory/
-│   │   ├── vector_store.py     # Qdrant client, HNSW collection setup, search
-│   │   ├── slack_memory.py     # Workspace-wide cross-channel Slack memory & backfill
-│   │   └── learnings_manager.py# Persistent operational rules & auto-learning
-│   ├── services/
-│   │   ├── academic_ingestor.py# Hybrid PDF/Markdown chunker, reranker & Qdrant indexer
-│   │   ├── courseworks_client.py# Columbia CourseWorks API client + 401/403 Slack auth alerts
-│   │   ├── gradescope_ed_sync.py# Playwright scraper for Gradescope deadlines & Ed Discussion
-│   │   ├── google_workspace.py # Google Calendar (Argus secondary cal, study slots) & Gmail
-│   │   ├── observability.py    # Langfuse HTTP telemetry & 👍/👎 Slack feedback logger
-│   │   ├── health_watchdog.py  # Unified credential & backing-service health watchdog
-│   │   ├── pending_actions.py  # Persistent JSON store for interactive Slack Block Kit buttons
-│   │   └── paper_scanner.py    # arXiv API parser, categorizer, and auto-indexer
-│   ├── storage/
-│   │   └── excel_tracker.py    # Styled Excel career outreach pipeline manager
-│   ├── gateway/
-│   │   ├── slack_app.py        # Slack Socket Mode gateway, file/voice capture & interactive actions
-│   │   ├── ui_cards.py         # Block Kit approval cards, study timeblocks & feedback widgets
-│   │   └── web_server.py       # Interactive Mission Control web dashboard & REST API (:8000)
-│   ├── scheduler/
-│   │   └── cron_runner.py      # APScheduler daemon (briefings, pre-class prep, dossiers, watchdog)
-│   └── agents/
-│       ├── base.py             # BaseAgent with fast Gemini failover, audio transcription & telemetry
-│       ├── ai_radar.py         # AI Knowledge Scout & arXiv integration
-│       ├── career_outreach.py  # JD URL tailoring, Gmail recruiting sync & interview simulator
-│       ├── academic.py         # CourseWorks RAG, exam cheat sheets (PDF), quizzes (Anki) & prep briefs
-│       ├── comms_calendar.py   # Agenda, interactive Gmail triage, study blocks & meeting dossiers
-│       ├── project_mentor.py   # AI systems engineering roadmap architect
-│       └── linkedin_content.py # High-signal technical thought leadership drafts
-│
-└── tests/
-    ├── test_swarm.py           # Core agent, Excel, and routing unit tests
-    └── test_state_graph.py     # StateGraph interrupt & approval resume tests
-```
-
----
-
-## 🛡️ License
-
-Distributed under the **MIT License**. Created by [Abhishek](https://github.com/shakeabhishek).
+MIT. Built by [Abhishek](https://github.com/shakeabhishek).

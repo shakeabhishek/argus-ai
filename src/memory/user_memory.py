@@ -43,7 +43,7 @@ class UserMemoryStore:
                 "name": "Abhishek Pillai",
                 "role": "Lead AI Systems Engineer & Swarm Creator",
                 "facts": [
-                    "Graduate student at Columbia University taking COMS 6998 (High Performance ML) and COMS 4118 (OS)",
+                    "Graduate student at Columbia University (enrolled courses come from CourseWorks)",
                     "Specializes in CUDA kernel programming, Triton, distributed inference, and LLM runtimes",
                     "Primary administrator and creator of Argus Swarm",
                 ],
@@ -89,7 +89,7 @@ class UserMemoryStore:
                 "role": "Workspace Admin" if is_owner else "Workspace Collaborator / Tester",
                 "facts": (
                     [
-                        "Graduate student at Columbia University taking COMS 6998 and COMS 4118",
+                        "Graduate student at Columbia University (enrolled courses come from CourseWorks)",
                         "Specializes in GPU kernels (CUDA/Triton) and low-latency LLM serving runtimes",
                         "Primary administrator and creator of Argus Swarm",
                     ]

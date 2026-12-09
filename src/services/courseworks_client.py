@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 from config import config
+from src.utils.event_filters import is_office_hours
+from src.services.document_extractors import INGESTIBLE_EXTS
 
 logger = logging.getLogger(__name__)
 
@@ -89,7 +91,7 @@ class CourseWorksClient:
     - Official CourseWorks Access Token authentication (Bearer Token)
     - Browser Session Cookie authentication (for logged-in browser sessions at courseworks2.columbia.edu)
     - Automatic crawling of active courses, assignments, deadlines, and lecture materials
-    - Built-in simulation / mock mode when credentials are not yet set.
+    - Returns empty results (never sample data) when credentials are missing or rejected.
     """
 
     DEFAULT_BASE_URL = "https://courseworks2.columbia.edu"
@@ -286,21 +288,10 @@ class CourseWorksClient:
                 if courses:
                     return courses
 
-        # Realistic fallback / simulation courses for Columbia Engineering (SEAS)
-        return [
-            {
-                "id": 101,
-                "name": "COMS 6998: High Performance ML Systems",
-                "course_code": "COMS E6998",
-                "term": "Fall Semester",
-            },
-            {
-                "id": 102,
-                "name": "COMS 4118: Operating Systems I",
-                "course_code": "COMS W4118",
-                "term": "Fall Semester",
-            },
-        ]
+        # No fabricated courses: an empty list is the honest answer when the API is
+        # unconfigured or rejecting the token (auth failures already alert #argus-logs).
+        logger.warning("CourseWorks: no active courses returned (token missing, rejected, or API down).")
+        return []
 
     def categorize_courseworks_item(self, item: Dict[str, Any]) -> str:
         """Infers category: 'READING', 'QUIZ', 'ASSIGNMENT', or 'CLASS_SESSION'."""
@@ -314,7 +305,7 @@ class CourseWorksClient:
             return "QUIZ"
         if "reading" in title or "readings" in title or ("reading" in desc and "none" in sub_types):
             return "READING"
-        if item.get("type") == "event" or any(kw in title for kw in ["lecture", "session", "office hours", "oh"]):
+        if item.get("type") == "event" or is_office_hours(title) or any(kw in title for kw in ["lecture", "session"]):
             return "CLASS_SESSION"
         return "ASSIGNMENT"
 
@@ -455,54 +446,8 @@ class CourseWorksClient:
             items.sort(key=lambda x: x["hours_remaining"])
             return items
 
-        # Fallback simulation items with assignments, readings, and pre-class quizzes
-        return [
-            {
-                "id": "cw_sim_101",
-                "title": "Lab 2: Custom Triton FlashAttention Kernel Benchmark",
-                "course": "COMS 6998: High Performance ML Systems",
-                "category": "ASSIGNMENT",
-                "start_at": (now.replace(hour=23, minute=59)).isoformat(),
-                "end_at": (now.replace(hour=23, minute=59)).isoformat(),
-                "due_at": (now.replace(hour=23, minute=59)).isoformat(),
-                "due_human": "Friday at 11:59 PM",
-                "hours_remaining": 18.5,
-                "urgency": "CRITICAL",
-                "points_possible": 100,
-                "url": f"{self.base_url}/courses/101/assignments/2001",
-                "description": "Profile SRAM tile tiling, online softmax, and causal masking speedup over PyTorch standard SDPA.",
-            },
-            {
-                "id": "cw_sim_102",
-                "title": "FP&A 1: Required Readings on Profitability Analysis",
-                "course": "EMBA Financial Planning & Analysis",
-                "category": "READING",
-                "start_at": (now.replace(hour=19, minute=45)).isoformat(),
-                "end_at": (now.replace(hour=19, minute=45)).isoformat(),
-                "due_at": (now.replace(hour=19, minute=45)).isoformat(),
-                "due_human": "Saturday at 07:45 PM",
-                "hours_remaining": 28.0,
-                "urgency": "WARNING",
-                "points_possible": 0,
-                "url": f"{self.base_url}/courses/102/assignments/2002",
-                "description": "Read Handout #1, HCA Ch. 2 & 4, and GM's Volt - The Ugly Math of Low Sales, High Costs.",
-            },
-            {
-                "id": "cw_sim_103",
-                "title": "Pre-Class Quiz: Kernel Page Table Isolation",
-                "course": "COMS 4118: Operating Systems I",
-                "category": "QUIZ",
-                "start_at": (now.replace(hour=12, minute=0)).isoformat(),
-                "end_at": (now.replace(hour=12, minute=0)).isoformat(),
-                "due_at": (now.replace(hour=12, minute=0)).isoformat(),
-                "due_human": "Next Tuesday at 12:00 PM",
-                "hours_remaining": 54.0,
-                "urgency": "WARNING",
-                "points_possible": 10,
-                "url": f"{self.base_url}/courses/103/quizzes/3001",
-                "description": "Pre-class readiness assessment on x86-64 page directory structures and TLB invalidation.",
-            },
-        ]
+        # No fabricated deadlines: report nothing rather than invent assignments.
+        return items
 
     def get_upcoming_deadlines(self) -> List[Dict[str, Any]]:
         """Retrieves upcoming assignments, readings, and quizzes formatted for deadline tracking."""
@@ -685,14 +630,14 @@ class CourseWorksClient:
                 "doc_type": "announcement",
             })
 
-            # Download any PDF/text/markdown attachments linked directly on the announcement
+            # Download any ingestible attachment (PDF, Word, PowerPoint, Excel, images...) on the announcement
             for att in (a.get("attachments") or []):
                 if not isinstance(att, dict):
                     continue
                 afname = att.get("display_name") or att.get("filename")
                 afurl = att.get("url")
                 asize = att.get("size", 0)
-                if afname and afurl and afname.lower().endswith((".pdf", ".md", ".txt")):
+                if afname and afurl and Path(afname).suffix.lower() in INGESTIBLE_EXTS:
                     att_path = ann_dir / afname
                     if force_download or not att_path.exists() or (asize and att_path.stat().st_size != asize):
                         try:
@@ -888,93 +833,18 @@ class CourseWorksClient:
                 except Exception as ann_err:
                     logger.debug(f"Could not sync announcements for course {cid}: {ann_err}")
 
-        # If offline / mock or if directory is empty, seed realistic CourseWorks documents
-        if not synced_files:
-            synced_files = self._seed_sample_materials()
 
+        if not courses:
+            return {
+                "status": "error",
+                "error": "No active courses returned (CourseWorks token missing, rejected, or API down).",
+                "courses_count": 0,
+                "files_synced": 0,
+                "files": [],
+            }
         return {
             "status": "success",
             "courses_count": len(courses),
             "files_synced": len(synced_files),
             "files": synced_files,
         }
-
-    def _seed_sample_materials(self) -> List[Dict[str, Any]]:
-        """Seeds realistic CourseWorks course notes, lecture slides, and rubrics for testing RAG grounding."""
-        hpml_dir = self.docs_dir / "COMS6998_High_Performance_ML"
-        os_dir = self.docs_dir / "COMS4118_Operating_Systems"
-        hpml_dir.mkdir(parents=True, exist_ok=True)
-        os_dir.mkdir(parents=True, exist_ok=True)
-
-        docs = [
-            (
-                hpml_dir / "lecture_03_flashattention_and_triton.md",
-                "COMS 6998: High Performance ML Systems",
-                """# Lecture 3: FlashAttention-2 & Kernel Fusion in OpenAI Triton
-Course: COMS 6998 High Performance Machine Learning Systems
-Columbia University
-
-## Slide 12: The Memory Wall in Attention Computation
-- Standard PyTorch Attention computes `S = Q @ K.T`, writes `S` to GPU HBM, reads `S` to compute `P = softmax(S)`, writes `P` to HBM, and reads `P` to compute `O = P @ V`.
-- High Memory Overhead: Standard attention is O(N^2) memory footprint, bottlenecked by GPU High Bandwidth Memory (HBM) bandwidth rather than Tensor Core compute throughput.
-
-## Slide 14: FlashAttention-2 Tiling & Online Softmax Invariants
-- Online Softmax Invariant: Instead of computing the global softmax denominator over the entire row, FlashAttention-2 maintains running row-max `m_i` and running sum `l_i` across tiles.
-- SRAM Tile Allocation: Tile sizes `BLOCK_M=128`, `BLOCK_N=64` are loaded directly into fast GPU On-Chip Shared Memory (SRAM), eliminating intermediate HBM read/write rounds.
-- Backward Pass Speedup: Recomputes attention weights in SRAM on the fly during backpropagation instead of saving massive intermediate N-by-N attention matrices.
-""",
-            ),
-            (
-                hpml_dir / "lab_02_triton_rubric.md",
-                "COMS 6998: High Performance ML Systems",
-                """# Lab 2: Triton Kernel Optimization Rubric & Invariants
-Course: COMS 6998 High Performance ML Systems
-
-## Part 2A: Fused Kernel Implementation (40 Points)
-- Invariant 1 (Numerical Stability): Softmax scale `1.0 / sqrt(head_dim)` must be multiplied before exponentiation. Subtract row maximum `m_i` before `tl.exp()`.
-- Invariant 2 (Causal Masking): Threads processing upper-triangular tiles (`offs_m < offs_n`) must be masked out using `tl.where()`.
-- Test 2A-1: Kernel output must match `torch.nn.functional.scaled_dot_product_attention` with `atol=1e-3` on FP16/BF16 inputs.
-- Test 2A-2: Benchmark requirement: Achieve >= 2.5x speedup over PyTorch standard SDPA on sequence lengths N=2048 and N=4096 on NVIDIA GPUs.
-""",
-            ),
-            (
-                os_dir / "lecture_04_virtual_memory_paging.md",
-                "COMS 4118: Operating Systems I",
-                """# Lecture 4: Virtual Memory, Multi-Level Page Tables, and TLB Shootdowns
-Course: COMS 4118 Operating Systems I
-Columbia University
-
-## Slide 10: Multi-Level Page Table Translation
-- In x86-64 4-level paging (PML4 -> PDPT -> PD -> PT), virtual address is split into 9-bit offsets: bits 47-39 (PML4), 38-30 (PDPT), 29-21 (PD), 20-12 (PT), and 12-bit physical page offset (bits 11-0).
-- Page Fault Handling: When the Present bit (`P=0`) is clear, the MMU triggers an architectural trap `CR2` storing the faulting virtual address.
-
-## Slide 14: Translation Lookaside Buffer (TLB) Shootdowns & Invariants
-- Invariant 1 (Coherence): If a core modifies a page table entry (e.g. unmaps a page or marks it Copy-On-Write), all cores sharing that address space must invalidate their cached TLB entries.
-- TLB Shootdown Mechanism: The modifying core sends an Inter-Processor Interrupt (IPI) to all other cores, waiting for an acknowledgment barrier before freeing the underlying physical frame.
-""",
-            ),
-            (
-                os_dir / "assignment_03_paging_spec.md",
-                "COMS 4118: Operating Systems I",
-                """# Assignment 3: Kernel Page Table & Copy-On-Write Fork
-Course: COMS 4118 Operating Systems I
-
-## Implementation Objectives
-- Implement Copy-On-Write (COW) `fork()` in the Linux/xv6 kernel.
-- Invariant: When `fork()` is called, duplicate the page table mappings but clear the write flag `PTE_W` and set a custom software flag `PTE_COW`.
-- On Page Fault: If fault is caused by a write to a `PTE_COW` page, allocate a new physical page, copy content, set `PTE_W`, and decrement the reference count of the original frame.
-""",
-            ),
-        ]
-
-        seeded = []
-        for path, course_name, content in docs:
-            if not path.exists():
-                path.write_text(content.strip(), encoding="utf-8")
-            seeded.append({
-                "course": course_name,
-                "filename": path.name,
-                "path": str(path),
-                "size_bytes": path.stat().st_size,
-            })
-        return seeded

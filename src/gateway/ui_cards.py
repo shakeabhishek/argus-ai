@@ -1101,7 +1101,7 @@ class SlackCardBuilder:
                 "type": "actions",
                 "block_id": f"outreach_actions_{outreach_id}",
                 "elements": [
-                    {"type": "button", "text": {"type": "plain_text", "text": "Approve & Send", "emoji": False}, "style": "primary", "value": str(outreach_id), "action_id": "approve_outreach_action"},
+                    {"type": "button", "text": {"type": "plain_text", "text": "Approve (Mark Sent)", "emoji": False}, "style": "primary", "value": str(outreach_id), "action_id": "approve_outreach_action"},
                     {"type": "button", "text": {"type": "plain_text", "text": "Edit Draft", "emoji": False}, "value": str(outreach_id), "action_id": "edit_outreach_action"},
                     {"type": "button", "text": {"type": "plain_text", "text": "Skip", "emoji": False}, "style": "danger", "value": str(outreach_id), "action_id": "skip_outreach_action"},
                 ],

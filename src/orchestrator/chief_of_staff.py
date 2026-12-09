@@ -36,7 +36,7 @@ You oversee and coordinate an elite swarm of 5 domain specialist agents:
    - Drafts high-converting 90-word cold emails tailored to their infra stack.
    - Maintains the Excel outreach pipeline tracker (DRAFT -> SENT).
 3. AcademicAgent (Channel: #academic-copilot):
-   - Integrated with Columbia University CourseWorks LMS (COMS 6998, COMS 4118).
+   - Integrated with the Columbia University CourseWorks LMS (the user's actual enrolled courses come from CourseWorks; never assume a course list).
    - Ingests lecture slides and notes into Qdrant vector memory.
    - Provides Socratic tutoring with verbatim slide citations and alerts on upcoming deadlines.
 4. CommsCalendarAgent (Channel: #calendar-inbox):
@@ -238,7 +238,7 @@ Operational Rules & Learnings:
                 f"2. Systems Engineering Angle:\n{mentor_text[:1500]}\n\n"
                 f"Make it punchy, authoritative, zero fluff, ready to publish."
             )
-            li_text = self.linkedin_agent.generate_response(li_prompt, ctx)
+            li_text = self.linkedin_agent.generate_uncited(li_prompt, ctx)
             from src.gateway.ui_cards import SlackCardBuilder
             combined = (
                 f"### 1. Research Signal (AIRadar)\n{radar_text[:900]}\n\n"
@@ -320,13 +320,11 @@ Operational Rules & Learnings:
         ctx["user_context"] = self.user_memory.get_user_context(user_id, query=message)
         ctx["rules_context"] = self.learnings.format_rules_for_system_prompt()
         clean_channel = ctx.get("channel", "general").strip("#").lower()
-        cross_ctx = self.slack_memory.get_cross_channel_context(
+        ctx["_sources"] = list(ctx.get("_sources") or []) + self.slack_memory.get_cross_channel_sources(
             query=message,
             current_channel=clean_channel,
             limit=4,
         )
-        if cross_ctx:
-            ctx["cross_channel_context"] = cross_ctx
         return ctx
 
     def _finalize_result(self, res: Dict[str, Any], user_id: str, message: str, channel: str, user_name: str = "") -> Dict[str, Any]:

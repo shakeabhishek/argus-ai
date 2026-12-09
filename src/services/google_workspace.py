@@ -10,8 +10,23 @@ from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from config import config
+from src.utils.event_filters import is_office_hours
 
 logger = logging.getLogger(__name__)
+
+
+def _same_instant(a: Optional[str], b: Optional[str]) -> bool:
+    """True when two ISO datetimes (or all-day dates) denote the same start."""
+    if not a or not b:
+        return False
+    try:
+        da = datetime.fromisoformat(str(a).replace("Z", "+00:00"))
+        db = datetime.fromisoformat(str(b).replace("Z", "+00:00"))
+        if (da.tzinfo is None) != (db.tzinfo is None):
+            return da.replace(tzinfo=None) == db.replace(tzinfo=None)
+        return da == db
+    except Exception:
+        return str(a)[:16] == str(b)[:16]
 
 
 class GoogleWorkspaceClient:
@@ -21,7 +36,8 @@ class GoogleWorkspaceClient:
     - OAuth2 Token loading and automatic token refresh
     - Google Calendar API: agenda retrieval, conflict detection, tight turnaround alerts
     - Gmail API: unread message retrieval, priority triage, automated reply draft creation
-    - Built-in simulation / mock mode when credentials are not yet authorized.
+    - Never fabricates data: when credentials are missing or a call fails, results are empty
+      or carry status 'failed' so callers can report the failure.
     """
 
     SCOPES = [
@@ -50,7 +66,6 @@ class GoogleWorkspaceClient:
         self.refresh_token: Optional[str] = config.GOOGLE_REFRESH_TOKEN or None
         self.client_id: Optional[str] = config.GOOGLE_CLIENT_ID or None
         self.client_secret: Optional[str] = config.GOOGLE_CLIENT_SECRET or None
-        self._simulated_events: List[Dict[str, Any]] = []
         self.synced_events_file = synced_events_file or (config.DATA_DIR / "synced_calendar_events.json")
         self._synced_events = self._load_synced_events()
 
@@ -223,11 +238,15 @@ class GoogleWorkspaceClient:
                 if refreshed and new_tok:
                     headers["Authorization"] = f"Bearer {new_tok}"
                     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-                    with urllib.request.urlopen(req, timeout=10) as resp:
-                        raw = resp.read()
-                        if not raw:
-                            return {"status": "ok", "code": resp.status}
-                        return json.loads(raw.decode("utf-8"))
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            raw = resp.read()
+                            if not raw:
+                                return {"status": "ok", "code": resp.status}
+                            return json.loads(raw.decode("utf-8"))
+                    except Exception as retry_err:
+                        logger.warning(f"Google Workspace request failed after token refresh on {url}: {retry_err}")
+                        return None
             logger.warning(f"Google Workspace request error on {url}: {e}")
             return None
         except Exception as err:
@@ -238,14 +257,18 @@ class GoogleWorkspaceClient:
     # Google Calendar Operations
     # --------------------------------------------------------------------------
 
+    def _fetch_calendar_list(self) -> Optional[List[Dict[str, Any]]]:
+        """Calendar list, or None when the request failed (so callers can tell failure from 'none')."""
+        if not self.is_authenticated:
+            return None
+        res = self._authorized_request(f"{self.CALENDAR_API_BASE}/users/me/calendarList")
+        if res and "items" in res:
+            return res["items"]
+        return None
+
     def list_user_calendars(self) -> List[Dict[str, Any]]:
         """Retrieves list of all calendars accessible by the user."""
-        if self.is_authenticated:
-            url = f"{self.CALENDAR_API_BASE}/users/me/calendarList"
-            res = self._authorized_request(url)
-            if res and "items" in res:
-                return res["items"]
-        return []
+        return self._fetch_calendar_list() or []
 
     def get_calendar_by_name(self, name: str = "Argus") -> Optional[Dict[str, Any]]:
         """Finds a calendar matching the given name (case-insensitive)."""
@@ -256,11 +279,32 @@ class GoogleWorkspaceClient:
         return None
 
     def get_target_calendar_id(self, preferred_name: str = "Argus") -> str:
-        """Returns the ID of the preferred calendar (e.g. 'Argus'), or falls back to 'primary'."""
-        cal = self.get_calendar_by_name(preferred_name)
-        if cal and "id" in cal:
-            logger.info(f"Targeting dedicated Google Calendar '{preferred_name}' (ID: {cal['id']})")
-            return cal["id"]
+        """Returns the ID of the preferred calendar (e.g. 'Argus').
+
+        Falls back to 'primary' only when the calendar list was fetched successfully and
+        the preferred calendar truly does not exist. A transient list failure reuses the
+        last resolved ID instead, so a blip never re-creates a whole batch on 'primary'.
+        """
+        cache = self.__dict__.setdefault("_target_cal_cache", {})
+        key = preferred_name.strip().lower()
+        calendars = self._fetch_calendar_list()
+        if calendars is not None:
+            for cal in calendars:
+                if cal.get("summary", "").strip().lower() == key and cal.get("id"):
+                    cache[key] = cal["id"]
+                    return cal["id"]
+            cache[key] = "primary"
+            return "primary"
+        if key in cache:
+            return cache[key]
+        # Last resort: the calendar this client has synced into before (from the persisted cache).
+        known = [str(k).split(":", 1)[0] for k in self._synced_events
+                 if "@group.calendar.google.com:" in str(k)]
+        if known:
+            cid = max(set(known), key=known.count)
+            logger.warning(f"Calendar list unavailable; reusing last known '{preferred_name}' calendar {cid}.")
+            return cid
+        logger.warning(f"Calendar list unavailable and no known '{preferred_name}' calendar; using 'primary'.")
         return "primary"
 
     def check_argus_calendar_status(self) -> Dict[str, Any]:
@@ -293,7 +337,7 @@ class GoogleWorkspaceClient:
         Features:
         - Configurable popup alerts (default: 24 hours and 3 hours before due time).
         - Idempotent: checks for existing events with identical title/time to avoid duplicates.
-        - Graceful mock simulation mode when Google OAuth is not yet configured.
+        - Returns status 'failed' (never a simulated event) when OAuth is missing or the API errors.
         """
         if reminders_minutes is None:
             reminders_minutes = [1440, 180]  # 24h and 3h before
@@ -321,89 +365,104 @@ class GoogleWorkspaceClient:
         target_cal_id = calendar_id or self.get_target_calendar_id("Argus")
 
         event_key = f"{target_cal_id}:{courseworks_id}" if courseworks_id else None
+
+        if not self.is_authenticated:
+            return {
+                "status": "failed",
+                "summary": summary,
+                "start": start_time,
+                "calendar_id": target_cal_id,
+                "message": "Google Calendar is not authenticated (token missing or expired); nothing was created.",
+            }
+
         if event_key and event_key in self._synced_events:
             cached = self._synced_events[event_key]
-            # If cached event was a simulation (sim_cal_) but we are now authenticated, proceed to create live event
-            if not (self.is_authenticated and str(cached.get("id", "")).startswith("sim_cal_")):
-                return {
-                    "status": "exists",
-                    "id": cached.get("id"),
+            cached_id = str(cached.get("id", ""))
+            if cached_id and not cached_id.startswith("sim_cal_"):
+                if _same_instant(cached.get("start"), start_time):
+                    return {
+                        "status": "exists",
+                        "id": cached_id,
+                        "summary": summary,
+                        "start": start_time,
+                        "calendar_id": target_cal_id,
+                        "message": f"Event already recorded as synced to calendar '{target_cal_id}'.",
+                    }
+                # The source item moved (e.g. a CourseWorks due date changed): move the event.
+                patch_url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(target_cal_id)}/events/{urllib.parse.quote(cached_id)}"
+                res = self._authorized_request(patch_url, method="PATCH", payload={
                     "summary": summary,
-                    "start": start_time,
-                    "calendar_id": target_cal_id,
-                    "message": f"Event already recorded as synced to calendar '{target_cal_id}'.",
-                }
-
-        if self.is_authenticated:
-            # Check for existing event to prevent duplicate entries
-            try:
-                check_url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(target_cal_id)}/events?q={urllib.parse.quote(summary[:40])}"
-                existing = self._authorized_request(check_url)
-                if existing and "items" in existing:
-                    for ev in existing["items"]:
-                        if ev.get("summary") == summary:
-                            if event_key:
-                                self._synced_events[event_key] = {"id": ev.get("id"), "summary": summary, "start": start_time, "calendar_id": target_cal_id}
-                                self._save_synced_events()
-                            return {
-                                "status": "exists",
-                                "id": ev.get("id"),
-                                "summary": summary,
-                                "start": start_time,
-                                "calendar_id": target_cal_id,
-                                "message": f"Event already exists on Google Calendar '{target_cal_id}'.",
-                            }
-            except Exception as e:
-                logger.debug(f"Calendar duplicate check warning: {e}")
-
-            url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(target_cal_id)}/events"
-            res = self._authorized_request(url, method="POST", payload=payload)
-            if res and "id" in res:
-                if event_key:
-                    self._synced_events[event_key] = {
+                    "start": payload["start"],
+                    "end": payload["end"],
+                })
+                if res and "id" in res:
+                    cached.update({"start": start_time, "end": end_time, "summary": summary,
+                                   "synced_at": datetime.now(timezone.utc).isoformat()})
+                    self._save_synced_events()
+                    return {
+                        "status": "updated",
                         "id": res["id"],
                         "summary": summary,
+                        "html_link": res.get("htmlLink", ""),
                         "start": start_time,
                         "end": end_time,
                         "calendar_id": target_cal_id,
-                        "synced_at": datetime.now(timezone.utc).isoformat(),
                     }
-                    self._save_synced_events()
-                return {
-                    "status": "created",
+                # Event was deleted on the calendar side (or patch failed): fall through and recreate.
+                logger.info(f"Cached event {cached_id} could not be updated; recreating '{summary}'.")
+
+        # Duplicate check: same title AND same start time (a recurring title on another day is not a duplicate)
+        try:
+            check_url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(target_cal_id)}/events?q={urllib.parse.quote(summary[:40])}&singleEvents=true"
+            existing = self._authorized_request(check_url)
+            for ev in (existing or {}).get("items", []):
+                ev_start = (ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date")
+                if ev.get("summary") == summary and _same_instant(ev_start, start_time):
+                    if event_key:
+                        self._synced_events[event_key] = {"id": ev.get("id"), "summary": summary, "start": start_time, "end": end_time, "calendar_id": target_cal_id}
+                        self._save_synced_events()
+                    return {
+                        "status": "exists",
+                        "id": ev.get("id"),
+                        "summary": summary,
+                        "html_link": ev.get("htmlLink", ""),
+                        "start": start_time,
+                        "calendar_id": target_cal_id,
+                        "message": f"Event already exists on Google Calendar '{target_cal_id}'.",
+                    }
+        except Exception as e:
+            logger.debug(f"Calendar duplicate check warning: {e}")
+
+        url = f"{self.CALENDAR_API_BASE}/calendars/{urllib.parse.quote(target_cal_id)}/events"
+        res = self._authorized_request(url, method="POST", payload=payload)
+        if res and "id" in res:
+            if event_key:
+                self._synced_events[event_key] = {
                     "id": res["id"],
                     "summary": summary,
-                    "html_link": res.get("htmlLink", ""),
                     "start": start_time,
                     "end": end_time,
                     "calendar_id": target_cal_id,
+                    "synced_at": datetime.now(timezone.utc).isoformat(),
                 }
-
-        # Simulation mode fallback
-        sim_id = f"sim_cal_{hashlib.md5(summary.encode()).hexdigest()[:8]}"
-        sim_ev = {
-            "status": "created",
-            "id": sim_id,
-            "summary": summary,
-            "start": start_time,
-            "end": end_time,
-            "description": description,
-            "location": location,
-            "calendar_id": target_cal_id,
-            "is_simulation": not self.is_authenticated,
-        }
-        self._simulated_events.append(sim_ev)
-        if event_key:
-            self._synced_events[event_key] = {
-                "id": sim_id,
+                self._save_synced_events()
+            return {
+                "status": "created",
+                "id": res["id"],
                 "summary": summary,
+                "html_link": res.get("htmlLink", ""),
                 "start": start_time,
                 "end": end_time,
                 "calendar_id": target_cal_id,
-                "synced_at": datetime.now(timezone.utc).isoformat(),
             }
-            self._save_synced_events()
-        return sim_ev
+
+        return {
+            "status": "failed",
+            "summary": summary,
+            "start": start_time,
+            "calendar_id": target_cal_id,
+            "message": "Google Calendar rejected the create request (see #argus-logs / container logs).",
+        }
 
     def delete_calendar_event(self, event_id: str, calendar_id: Optional[str] = None) -> bool:
         """Deletes an event from Google Calendar and purges it from local sync cache."""
@@ -416,9 +475,6 @@ class GoogleWorkspaceClient:
             if res and res.get("status") == "ok":
                 success = True
                 logger.info(f"Successfully deleted event '{event_id}' from Google Calendar '{target_cal_id}'.")
-        else:
-            self._simulated_events = [ev for ev in self._simulated_events if ev.get("id") != event_id]
-            success = True
 
         # Purge from _synced_events cache if present
         keys_to_remove = [k for k, v in self._synced_events.items() if v.get("id") == event_id]
@@ -460,7 +516,7 @@ class GoogleWorkspaceClient:
 
             # Skip office hours — user does not want these as calendar blockers
             title_lower = title.lower()
-            if re.search(r"\boh\b|office\s*hour", title_lower):
+            if is_office_hours(title_lower):
                 logger.debug(f"Skipping office hours event from calendar sync: {title}")
                 continue
 
@@ -508,7 +564,7 @@ class GoogleWorkspaceClient:
                 calendar_id=target_cal_id,
             )
 
-            if res.get("status") == "created":
+            if res.get("status") in ("created", "updated"):
                 created.append(res)
             elif res.get("status") == "exists":
                 already_present.append(res)
@@ -689,7 +745,7 @@ class GoogleWorkspaceClient:
             # Also merge secondary Academic/LionMail calendar if authenticated
             if self.academic_access_token or self.academic_refresh_token:
                 url = f"{self.CALENDAR_API_BASE}/calendars/primary/events?{urllib.parse.urlencode(params)}"
-                res_a = self._authorized_request(url, use_academic=True)
+                res_a = self._authorized_request(url, token=self.academic_access_token)
                 if res_a and "items" in res_a:
                     for item in res_a["items"]:
                         if item.get("status") == "cancelled":
@@ -729,51 +785,6 @@ class GoogleWorkspaceClient:
 
         logger.warning("Google Calendar API returned no upcoming events. Returning empty list.")
         return []
-
-    def _get_simulation_events(self, now: datetime) -> List[Dict[str, Any]]:
-        today_str = now.strftime("%Y-%m-%d")
-        return [
-            {
-                "id": "cal_101",
-                "title": "CS 725 Lecture: FlashAttention-2 & Kernel Fusion",
-                "start": f"{today_str}T10:00:00",
-                "end": f"{today_str}T11:30:00",
-                "time_human": "10:00 AM - 11:30 AM",
-                "location": "Gates Hall 402",
-                "meet_link": "",
-                "description": "Analysis of SRAM tile allocation and online softmax invariants.",
-            },
-            {
-                "id": "cal_102",
-                "title": "Distributed Systems Lab 2 Raft Sync",
-                "start": f"{today_str}T11:30:00",
-                "end": f"{today_str}T12:00:00",
-                "time_human": "11:30 AM - 12:00 PM",
-                "location": "Google Meet",
-                "meet_link": "https://meet.google.com/abc-raft-sync",
-                "description": "Code review on split-brain partition recovery and AppendEntries heartbeats.",
-            },
-            {
-                "id": "cal_103",
-                "title": "Research Sync: RadixAttention & vLLM KV Cache Sharing",
-                "start": f"{today_str}T14:00:00",
-                "end": f"{today_str}T14:45:00",
-                "time_human": "02:00 PM - 02:45 PM",
-                "location": "Google Meet",
-                "meet_link": "https://meet.google.com/xyz-llm-infra",
-                "description": "Evaluating prefix caching hit rates across multi-turn evaluation datasets.",
-            },
-            {
-                "id": "cal_104",
-                "title": "Technical Screen: Scale AI (AI Inference Infrastructure)",
-                "start": f"{today_str}T16:30:00",
-                "end": f"{today_str}T17:00:00",
-                "time_human": "04:30 PM - 05:00 PM",
-                "location": "Google Meet",
-                "meet_link": "https://meet.google.com/scale-infra-screen",
-                "description": "Chat with Engineering Lead regarding custom PagedAttention engines and TTFT latency.",
-            },
-        ]
 
     def analyze_calendar_schedule(self, events: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Analyzes schedule for overlapping conflicts, back-to-back tight turnarounds, and focus time."""
@@ -878,70 +889,58 @@ class GoogleWorkspaceClient:
         logger.warning("Gmail API returned no emails (auth may have expired). Returning empty inbox instead of simulation data.")
         return []
 
-    def _get_simulation_emails(self) -> List[Dict[str, Any]]:
-        return [
-            {
-                "id": "email_201",
-                "from": "Prof. Leslie <leslie@cs.cornell.edu>",
-                "subject": "CS 651: Hints on Raft Lab 2 Split-Brain Partitions",
-                "date": "Today, 9:15 AM",
-                "snippet": "I noticed several teams struggling with RPC timeout backoffs when 2 nodes are partitioned from 3. Remember that minority nodes must not commit log entries...",
-            },
-            {
-                "id": "email_202",
-                "from": "Sarah Jenkins <sjenkins@scale.com>",
-                "subject": "Scale AI | Systems & Inference Platform Interview",
-                "date": "Today, 8:40 AM",
-                "snippet": "Hi Abhishek, our team loved your breakdown of custom PagedAttention and continuous batching. Are you available for a 30-min technical screen this afternoon?",
-            },
-            {
-                "id": "email_203",
-                "from": "The Batch <newsletter@deeplearning.ai>",
-                "subject": "Issue 280: Open Weights, Synthetic Pretraining, and Latency Scaling",
-                "date": "Today, 6:00 AM",
-                "snippet": "This week's top stories: Andrew Ng discusses reasoning models, hardware accelerators, and small language model adoption in edge devices...",
-            },
-        ]
-
     def mark_email_as_read(self, message_id: str) -> bool:
         """Marks a single email as read by removing the UNREAD label via the Gmail API."""
-        if self.is_authenticated:
+        token = None
+        if str(message_id).startswith("acad_"):
+            message_id = str(message_id)[len("acad_"):]
+            token = self.academic_access_token
+            if not token:
+                logger.warning(f"Cannot mark Columbia email {message_id} read: no academic token.")
+                return False
+        if self.is_authenticated or token:
             url = f"{self.GMAIL_API_BASE}/messages/{message_id}/modify"
             payload = {"removeLabelIds": ["UNREAD"]}
-            res = self._authorized_request(url, method="POST", payload=payload)
+            res = self._authorized_request(url, method="POST", payload=payload, token=token)
             if res and ("id" in res or res.get("status") == "ok"):
                 logger.info(f"Marked email {message_id} as read via Gmail API.")
                 return True
             logger.warning(f"Failed to mark email {message_id} as read.")
             return False
 
-        logger.info(f"[SIMULATION] Email {message_id} marked as read.")
-        return True
+        logger.warning(f"Cannot mark email {message_id} read: Gmail is not authenticated.")
+        return False
 
     def mark_emails_as_read(self, message_ids: List[str]) -> Dict[str, Any]:
-        """Batch marks multiple emails as read."""
+        """Batch marks multiple emails as read (Columbia 'acad_' ids go through the academic account)."""
         if not message_ids:
             return {"status": "success", "marked_count": 0, "ids": []}
 
-        if self.is_authenticated:
-            url = f"{self.GMAIL_API_BASE}/messages/batchModify"
-            payload = {
-                "ids": message_ids,
-                "removeLabelIds": ["UNREAD"],
-            }
-            res = self._authorized_request(url, method="POST", payload=payload)
-            return {
-                "status": "success",
-                "marked_count": len(message_ids),
-                "ids": message_ids,
-            }
+        primary_ids = [m for m in message_ids if not str(m).startswith("acad_")]
+        acad_ids = [m for m in message_ids if str(m).startswith("acad_")]
+        marked: List[str] = []
+        failed: List[str] = []
 
-        logger.info(f"[SIMULATION] Batch marked {len(message_ids)} emails as read.")
+        if primary_ids:
+            res = None
+            if self.is_authenticated:
+                res = self._authorized_request(
+                    f"{self.GMAIL_API_BASE}/messages/batchModify",
+                    method="POST",
+                    payload={"ids": primary_ids, "removeLabelIds": ["UNREAD"]},
+                )
+            (marked if res is not None else failed).extend(primary_ids)
+        for mid in acad_ids:
+            (marked if self.mark_email_as_read(mid) else failed).append(mid)
+
+        if failed:
+            logger.warning(f"Failed to mark {len(failed)} email(s) as read.")
         return {
-            "status": "simulated_success",
-            "marked_count": len(message_ids),
-            "ids": message_ids,
-            "is_simulation": True,
+            "status": "success" if not failed else ("partial" if marked else "failed"),
+            "marked_count": len(marked),
+            "failed_count": len(failed),
+            "ids": marked,
+            "failed_ids": failed,
         }
 
     def triage_inbox(self, max_results: int = 10, auto_mark_muted: bool = False) -> Dict[str, Any]:
@@ -1103,15 +1102,12 @@ class GoogleWorkspaceClient:
             res = self._authorized_request(f"{self.GMAIL_API_BASE}/messages/send", method="POST", payload=payload)
             if res and "id" in res:
                 return {"status": "sent", "id": res["id"], "to": to, "subject": subject}
+            reason = "Gmail rejected the send request (see container logs)."
+        else:
+            reason = "Gmail is not authenticated (token missing or expired)."
 
-        return {
-            "status": "simulated_sent",
-            "id": f"sim_mail_{hashlib.md5(body.encode()).hexdigest()[:8]}",
-            "to": to,
-            "subject": subject,
-            "body": body,
-            "is_simulation": not self.is_authenticated,
-        }
+        logger.error(f"Email to '{to}' ({subject!r}) NOT sent: {reason}")
+        return {"status": "failed", "to": to, "subject": subject, "body": body, "error": reason}
 
     def archive_email(self, message_id: str) -> bool:
         """Marks an email as read and removes it from INBOX (archives it) in Gmail."""

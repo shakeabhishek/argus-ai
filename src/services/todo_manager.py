@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 from config import config
+from src.utils.event_filters import is_office_hours
 
 logger = logging.getLogger(__name__)
 
@@ -186,9 +187,7 @@ class UnifiedTodoManager:
         """Filters out non-deliverable calendar noise: TA office hours, routine lectures without assignments."""
         t_low = (title or "").lower().strip()
         # 1. Office hours are ALWAYS noise on a todo list
-        if any(kw in t_low for kw in [
-            "office hour", "office hours", " oh", "oh ", "'s oh", "ta hours", "open office"
-        ]) or t_low.endswith(" oh"):
+        if is_office_hours(t_low):
             return True
         # 2. Routine class lectures without assignments or deliverables
         try:

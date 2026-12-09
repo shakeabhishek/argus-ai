@@ -38,6 +38,56 @@ class BaseAgent(ABC):
         else:
             logger.info(f"[{self.name}] GEMINI_API_KEY not configured; running in mock/preview mode.")
 
+    @classmethod
+    def _note_model_failure(cls, model_name: str, err: Exception) -> None:
+        """Put a failing model on cooldown. Daily-quota 429s honour the server's retry delay
+        (capped at 6h) so every request doesn't re-hit an exhausted model."""
+        import re
+        import time
+        err_s = str(err)
+        if not any(code in err_s for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"]):
+            return
+        delay = 90.0
+        m = re.search(r"retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", err_s)
+        if m and any(m.groups()):
+            h, mi, se = (float(x) if x else 0.0 for x in m.groups())
+            delay = max(delay, min(h * 3600 + mi * 60 + se, 6 * 3600))
+        cls._model_cooldowns[model_name] = time.time() + delay
+
+    @staticmethod
+    def _describe_llm_failure(err: Optional[Exception]) -> str:
+        err_s = str(err or "")
+        provider = "OpenAI" if err_s.startswith("OpenAI") else "Gemini"
+        if "RESOURCE_EXHAUSTED" in err_s or "429" in err_s or "insufficient_quota" in err_s:
+            return f"the {provider} quota is exhausted"
+        if "503" in err_s or "UNAVAILABLE" in err_s:
+            return f"{provider} is overloaded"
+        if "DEADLINE" in err_s or "timed out" in err_s.lower() or "Timeout" in err_s:
+            return f"{provider} timed out"
+        return f"{provider} returned an error"
+
+    def llm_unavailable_extra(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> str:
+        """Verifiable material an agent can still show when no model answered (default: none)."""
+        return ""
+
+    def _llm_unavailable_response(self, user_prompt: str, context: Optional[Dict[str, Any]], err: Optional[Exception]) -> str:
+        msg = (
+            f"*I couldn't answer this:* {self._describe_llm_failure(err)} on every model I tried. "
+            f"Nothing was generated, so treat this as no answer and try again later."
+        )
+        try:
+            from src.services import openai_client
+            oa = openai_client.spend_summary()
+            if openai_client._key() and not openai_client.available():
+                if oa["today_usd"] >= oa["daily_budget_usd"]:
+                    msg += f" (OpenAI was skipped: today's ${oa['daily_budget_usd']:.2f} budget is used up.)"
+                elif oa["total_usd"] >= oa["total_budget_usd"]:
+                    msg += f" (OpenAI was skipped: the ${oa['total_budget_usd']:.2f} total budget is used up.)"
+        except Exception:
+            pass
+        extra = self.llm_unavailable_extra(user_prompt, context)
+        return f"{msg}\n\n{extra}" if extra else msg
+
     def report_status(self, context: Optional[Dict[str, Any]], step_text: str):
         """Reports a live step-by-step status update to Slack (strictly <= 48 chars per Slack API limit)."""
         if context and callable(context.get("status_callback")) and step_text:
@@ -87,26 +137,59 @@ class BaseAgent(ABC):
             k: v for k, v in (context or {}).items()
             if k in {"user_name", "channel"} and v
         }
+        from src.utils import citations
+        sources = [] if (context or {}).get("_no_citations") else list((context or {}).get("_sources") or [])
+        sources_block = f"\n\n{citations.prompt_block(sources)}\n" if sources else ""
         full_prompt = (
             f"System: {self.system_prompt}{slack_formatting_guidelines}"
-            f"{rules_block}{user_block}{thread_block}{cross_channel_block}"
+            f"{rules_block}{user_block}{thread_block}{cross_channel_block}{sources_block}"
             f"\n\nMetadata: {meta_ctx}\n\nUser Request: {user_prompt}"
         )
 
+        images = []
+        if context and "image_paths" in context:
+            try:
+                from PIL import Image
+                for path in context["image_paths"][:2]:
+                    try:
+                        img = Image.open(path)
+                        img.load()  # verify it's readable
+                        images.append(img)
+                    except Exception as e:
+                        logger.warning(f"Could not load image {path}: {e}")
+            except ImportError:
+                logger.warning("PIL not installed, skipping image attachment")
+
+        # 0. OpenAI first (small model, hard spend cap). Any error, a benched key or a reached
+        #    budget falls through to Gemini below.
+        from src.services import openai_client
+        openai_err = None
+        if openai_client.available():
+            from src.services.observability import telemetry as _tel
+            t_oa = time.time()
+            try:
+                oa_text = openai_client.generate(full_prompt, images=images)
+                tid = _tel.record_generation(
+                    agent=self.name,
+                    model=f"openai:{openai_client.model()}",
+                    latency_ms=(time.time() - t_oa) * 1000.0,
+                    prompt_preview=user_prompt,
+                    response_preview=oa_text,
+                    status="ok",
+                    fallback_used=False,
+                    channel=str((context or {}).get("channel", "")),
+                    user_name=str((context or {}).get("user_name", "")),
+                    citations_count=len((context or {}).get("_grounded_results", []) or []),
+                )
+                if context is not None:
+                    context["_last_trace_id"] = tid
+                return SlackFormatter.format_for_slack(citations.attach(oa_text, sources))
+            except Exception as e:
+                openai_err = e
+                logger.warning(f"[{self.name}] OpenAI failed, falling back to Gemini: {e}")
+
         if self._client:
-            contents = [full_prompt]
-            if context and "image_paths" in context:
-                try:
-                    from PIL import Image
-                    for path in context["image_paths"][:2]:
-                        try:
-                            img = Image.open(path)
-                            img.load()  # verify it's readable
-                            contents.append(img)
-                        except Exception as e:
-                            logger.warning(f"Could not load image {path}: {e}")
-                except ImportError:
-                    logger.warning("PIL not installed, skipping image attachment")
+            contents = [full_prompt] + images
 
             primary_model = config.GEMINI_MODEL or "gemini-3.8-flash"
             fallback_pool = [
@@ -150,28 +233,30 @@ class BaseAgent(ABC):
                         )
                         if context is not None:
                             context["_last_trace_id"] = tid
-                        return SlackFormatter.format_for_slack(response.text)
+                        return SlackFormatter.format_for_slack(citations.attach(response.text, sources))
                 except Exception as e:
                     last_err = e
                     err_str = str(e)
                     logger.warning(f"[{self.name}] Primary model '{primary_model}' failed: {e}")
-                    if any(code in err_str for code in ["503", "UNAVAILABLE", "429", "DEADLINE_EXCEEDED"]):
-                        self._model_cooldowns[primary_model] = time.time() + 90.0
+                    self._note_model_failure(primary_model, e)
 
             # 2. Race independent fallback models in parallel (text-only) so first 200 OK wins immediately
             self.report_status(context, "Racing backup Gemini models...")
 
             def _call_fallback(model_name: str):
+                # Same contents as the primary (incl. attached images), so a failover
+                # never answers a screenshot question without the screenshot.
                 resp = self._client.models.generate_content(
                     model=model_name,
-                    contents=[full_prompt],
+                    contents=contents,
                 )
                 if resp and resp.text:
                     return model_name, resp.text
                 raise RuntimeError(f"Empty response from {model_name}")
 
-            executor = ThreadPoolExecutor(max_workers=len(fallback_pool))
-            future_to_model = {executor.submit(_call_fallback, m): m for m in fallback_pool}
+            live_pool = [m for m in fallback_pool if self._model_cooldowns.get(m, 0) <= time.time()] or fallback_pool
+            executor = ThreadPoolExecutor(max_workers=len(live_pool))
+            future_to_model = {executor.submit(_call_fallback, m): m for m in live_pool}
             try:
                 for fut in as_completed(future_to_model, timeout=20):
                     mname = future_to_model[fut]
@@ -193,9 +278,10 @@ class BaseAgent(ABC):
                         if context is not None:
                             context["_last_trace_id"] = tid
                         executor.shutdown(wait=False, cancel_futures=True)
-                        return SlackFormatter.format_for_slack(winner_text)
+                        return SlackFormatter.format_for_slack(citations.attach(winner_text, sources))
                     except Exception as fe:
                         last_err = fe
+                        self._note_model_failure(mname, fe)
                         logger.warning(f"[{self.name}] Fallback model '{mname}' failed: {fe}")
             except Exception as timeout_err:
                 last_err = timeout_err
@@ -203,7 +289,7 @@ class BaseAgent(ABC):
             finally:
                 executor.shutdown(wait=False, cancel_futures=True)
 
-            logger.error(f"[{self.name}] All Gemini models failed. Falling back to deterministic response: {last_err}")
+            logger.error(f"[{self.name}] All Gemini models failed; returning an explicit 'no answer': {last_err}")
             tid = telemetry.record_generation(
                 agent=self.name,
                 model=primary_model,
@@ -219,9 +305,29 @@ class BaseAgent(ABC):
             )
             if context is not None:
                 context["_last_trace_id"] = tid
-            return SlackFormatter.format_for_slack(self.fallback_response(user_prompt, context))
+                context["_llm_failed"] = True
+            return SlackFormatter.format_for_slack(self._llm_unavailable_response(user_prompt, context, last_err))
 
+        if openai_err is not None:
+            if context is not None:
+                context["_llm_failed"] = True
+            return SlackFormatter.format_for_slack(self._llm_unavailable_response(user_prompt, context, openai_err))
         return SlackFormatter.format_for_slack(self.fallback_response(user_prompt, context))
+
+    def generate_uncited(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> str:
+        """generate_response for text that leaves Argus (email/LinkedIn drafts) or must stay
+        machine-parseable (JSON): no sources block, no Sources footer."""
+        if context is None:
+            return self.generate_response(user_prompt, {"_no_citations": True})
+        had = context.get("_no_citations")
+        context["_no_citations"] = True
+        try:
+            return self.generate_response(user_prompt, context)
+        finally:
+            if had is None:
+                context.pop("_no_citations", None)
+            else:
+                context["_no_citations"] = had
 
     def plan_tool_call(
         self,
@@ -298,6 +404,15 @@ class BaseAgent(ABC):
                 return obj
             return None
 
+        from src.services import openai_client
+        if openai_client.available():
+            try:
+                plan = _parse_json(openai_client.generate(planner_prompt, max_tokens=400, json_mode=True, timeout=25))
+                if plan:
+                    return plan
+            except Exception as e:
+                logger.warning(f"[{self.name}] OpenAI planner failed, falling back to Gemini: {e}")
+
         for mname in candidate_models:
             try:
                 from google.genai import types
@@ -314,9 +429,7 @@ class BaseAgent(ABC):
                     logger.info(f"[{self.name}] LLM Router ({mname}) -> tool={parsed.get('tool')} args={parsed.get('args')}")
                     return parsed
             except Exception as e:
-                err_s = str(e)
-                if any(code in err_s for code in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
-                    self._model_cooldowns[mname] = time.time() + 60.0
+                self._note_model_failure(mname, e)
                 logger.debug(f"[{self.name}] Planner model '{mname}' failed: {e}")
 
         return None

@@ -156,6 +156,19 @@ Return ONLY a valid JSON object matching this schema:
 }}
 If the user is merely asking a question or greeting, set is_rule to false."""
 
+        def _verdict(raw: str) -> Optional[Dict[str, Any]]:
+            raw = re.sub(r"^```json\s*", "", (raw or "").strip())
+            raw = re.sub(r"\s*```$", "", raw)
+            return json.loads(raw)
+
+        # A model's answer is final, "not a rule" included: asking the next model only burns quota.
+        from src.services import openai_client
+        if openai_client.available():
+            try:
+                data = _verdict(openai_client.generate(prompt, max_tokens=300, json_mode=True, timeout=20))
+                return data if data.get("is_rule") and data.get("rule") else None
+            except Exception as e:
+                logger.debug(f"[AutoLearningEngine] OpenAI failed: {e}")
         if self._client:
             models_to_try = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"]
             for model_name in models_to_try:
@@ -165,12 +178,8 @@ If the user is merely asking a question or greeting, set is_rule to false."""
                         contents=prompt,
                     )
                     if response and response.text:
-                        raw = response.text.strip()
-                        raw = re.sub(r"^```json\s*", "", raw)
-                        raw = re.sub(r"\s*```$", "", raw)
-                        data = json.loads(raw)
-                        if data.get("is_rule") and data.get("rule"):
-                            return data
+                        data = _verdict(response.text)
+                        return data if data.get("is_rule") and data.get("rule") else None
                 except Exception as e:
                     logger.debug(f"[AutoLearningEngine] Model {model_name} failed: {e}")
 
