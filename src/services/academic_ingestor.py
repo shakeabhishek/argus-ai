@@ -467,32 +467,45 @@ class AcademicIngestor:
                     seen_ids.add(tc.get("id"))
 
         if target_course:
-            # Fetch a generous pool strictly inside target_course so announcements & specific slides are always evaluated
+            # Build a focused topic-only query (strip stopwords & course-title tokens) so dense vector search
+            # inside target_course targets the actual topic (e.g. "final presentations") instead of "Welcome to <Course>"
+            stop_w = {
+                "what", "when", "where", "who", "why", "how", "which", "did", "does", "do",
+                "is", "are", "was", "were", "the", "a", "an", "of", "to", "in", "on", "for",
+                "with", "about", "from", "by", "at", "my", "our", "your", "this", "that",
+                "class", "course", "professor", "prof", "teacher", "instructor", "say", "said",
+                "tell", "me", "please", "can", "you", "there", "any", "have", "has",
+            }
+            c_toks = set(re.findall(r"\b[a-z0-9]{2,}\b", target_course.lower()))
+            if "generative" in c_toks:
+                c_toks.update({"gen", "genai"})
+            topic_tokens = [t for t in re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query) if t.lower() not in stop_w and t.lower() not in c_toks]
+            topic_query = " ".join(topic_tokens).strip() or query
+
             filtered_course_cands = self.vector_store.search(
-                query=query,
+                query=topic_query,
                 domain="academic",
                 course=target_course,
-                limit=max(fetch_limit * 4, 80),
+                limit=max(fetch_limit * 5, 100),
             )
             for cc in filtered_course_cands:
                 if cc.get("id") not in seen_ids:
                     candidates.append(cc)
                     seen_ids.add(cc.get("id"))
 
-            # Also pull announcements specifically if query references what prof said/announced/presentations/exams/deadlines
             if any(w in query.lower() for w in ["announce", "professor", "prof", "say", "said", "presentation", "final", "exam", "deadline", "logistics", "format", "project", "update"]):
                 ann_cands = self.vector_store.search(
-                    query=f"announcement {query}",
+                    query=f"announcement {topic_query}",
                     domain="academic",
                     course=target_course,
-                    limit=max(fetch_limit * 2, 40),
+                    limit=max(fetch_limit * 3, 60),
                 )
                 for ac in ann_cands:
                     if ac.get("id") not in seen_ids:
                         candidates.append(ac)
                         seen_ids.add(ac.get("id"))
 
-            course_candidates = self.vector_store.search(query=f"{target_course} {query}", domain="academic", limit=fetch_limit)
+            course_candidates = self.vector_store.search(query=f"{target_course} {topic_query}", domain="academic", limit=fetch_limit)
             for cc in course_candidates:
                 if cc.get("id") not in seen_ids:
                     candidates.append(cc)
