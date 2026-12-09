@@ -4,6 +4,9 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from config import config
 
 DATABASE_URL = os.getenv("DATABASE_URL")
+# SQLAlchemy 2.1 maps a bare postgresql:// URL to psycopg 3; the image ships psycopg2.
+if DATABASE_URL and DATABASE_URL.startswith(("postgresql://", "postgres://")):
+    DATABASE_URL = "postgresql+psycopg2://" + DATABASE_URL.split("://", 1)[1]
 
 Base = declarative_base()
 

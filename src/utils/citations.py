@@ -90,7 +90,14 @@ def footer(text: str, sources: List[Dict[str, Any]]) -> str:
     lines: List[str] = []
     if used:
         lines.append("*Sources*")
-        lines += [_render(i, sources[i - 1]) for i in used]
+        # In number order; numbers that point at the same source share one line ("[4][5] …").
+        groups: Dict[str, List[int]] = {}
+        for i in sorted(used):
+            s = sources[i - 1]
+            groups.setdefault(f"{s.get('label')}|{s.get('url') or ''}", []).append(i)
+        for nums in groups.values():
+            line = _render(nums[0], sources[nums[0] - 1])
+            lines.append("".join(f"[{n}]" for n in nums) + line[line.index("]") + 1:])
     else:
         retrieved = [(i, s) for i, s in enumerate(sources, 1) if s.get("kind") == "course"][:3]
         if retrieved:

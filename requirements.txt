@@ -19,7 +19,7 @@ langchain-core>=0.3.0
 playwright==1.62.0
 
 
-sqlalchemy>=2.0.0
+sqlalchemy>=2.0.0,<2.2
 psycopg2-binary>=2.9.0
 
 # Document ingestion (Word, PowerPoint, legacy Excel, RTF, image OCR incl. HEIC)
