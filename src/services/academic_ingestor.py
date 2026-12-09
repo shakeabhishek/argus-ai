@@ -430,16 +430,30 @@ class AcademicIngestor:
                     seen_ids.add(tc.get("id"))
 
         if target_course:
+            # Fetch a generous pool strictly inside target_course so announcements & specific slides are always evaluated
             filtered_course_cands = self.vector_store.search(
                 query=query,
                 domain="academic",
                 course=target_course,
-                limit=fetch_limit,
+                limit=max(fetch_limit * 4, 80),
             )
             for cc in filtered_course_cands:
                 if cc.get("id") not in seen_ids:
                     candidates.append(cc)
                     seen_ids.add(cc.get("id"))
+
+            # Also pull announcements specifically if query references what prof said/announced/presentations/exams/deadlines
+            if any(w in query.lower() for w in ["announce", "professor", "prof", "say", "said", "presentation", "final", "exam", "deadline", "logistics", "format", "project", "update"]):
+                ann_cands = self.vector_store.search(
+                    query=f"announcement {query}",
+                    domain="academic",
+                    course=target_course,
+                    limit=max(fetch_limit * 2, 40),
+                )
+                for ac in ann_cands:
+                    if ac.get("id") not in seen_ids:
+                        candidates.append(ac)
+                        seen_ids.add(ac.get("id"))
 
             course_candidates = self.vector_store.search(query=f"{target_course} {query}", domain="academic", limit=fetch_limit)
             for cc in course_candidates:

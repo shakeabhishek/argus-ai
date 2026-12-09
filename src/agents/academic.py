@@ -452,8 +452,8 @@ Your objectives:
                 search_query = f"{search_query} Final Exam date window schedule Due Date"
             else:
                 search_query = f"{search_query} syllabus HW release and due dates Due date Homework Assignment"
-        if target_course and target_course.lower() not in search_query.lower():
-            search_query = f"{target_course} {search_query}"
+        # Do NOT prepend the 10-word canonical course name into search_query when target_course
+        # is already passed as a Qdrant payload filter — otherwise course-title tokens swamp the topic tokens!
 
         # Anchor conversational follow-ups using the thread context
         if context and context.get("thread_context"):
