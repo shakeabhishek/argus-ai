@@ -1,4 +1,10 @@
+<div align="center">
+
+<img src="docs/assets/argus-logo.png" alt="Argus logo" width="140">
+
 # Argus
+
+</div>
 
 <div align="center">
 
