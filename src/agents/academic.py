@@ -594,29 +594,19 @@ Your objectives:
             "trace_id": context.get("_last_trace_id"),
         }
 
-    @staticmethod
-    def _short_course(course: str) -> str:
-        """'COMSW 4701: 001 2026 3 - ARTIFICIAL INTELLIGENCE' -> 'COMSW 4701'; long names trimmed."""
-        course = " ".join(str(course or "").split())
-        m = re.match(r"^([A-Z]{2,6}\s?[A-Z]?\d{4}[A-Z]?)\b", course)
-        if m:
-            return m.group(1)
-        return course if len(course) <= 48 else course[:48].rsplit(" ", 1)[0] + "…"
-
     @classmethod
     def _course_sources(cls, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """One numbered source per course/file/page: several chunks of the same slide are merged,
         so the model can't cite one slide under two numbers."""
+        from src.utils.source_labels import describe
+
         merged: Dict[str, Dict[str, Any]] = {}
         for r in results:
-            label = " · ".join(
-                x for x in (cls._short_course(r.get("course")), " ".join(str(r.get("filename") or "").split()),
-                            " ".join(str(r.get("page") or "").split())) if x
-            )
-            if label in merged:
-                merged[label]["text"] += "\n…\n" + r.get("text", "")
+            d = describe(r)
+            if d["label"] in merged:
+                merged[d["label"]]["text"] += "\n…\n" + r.get("text", "")
             else:
-                merged[label] = {"label": label, "text": r.get("text", ""), "kind": "course"}
+                merged[d["label"]] = {**d, "text": r.get("text", ""), "kind": "course"}
         return list(merged.values())
 
     def _ground(self, context: Dict[str, Any], results: List[Dict[str, Any]]) -> str:

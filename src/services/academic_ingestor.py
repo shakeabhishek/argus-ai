@@ -703,6 +703,7 @@ class AcademicIngestor:
                 "citation": citation,
                 "course": course,
                 "filename": filename,
+                "file_path": file_path_str,
                 "page": page,
                 "doc_type": doc_type,
                 "text": text,

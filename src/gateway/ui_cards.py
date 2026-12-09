@@ -1548,6 +1548,14 @@ class SlackCardBuilder:
         label, color = agent_styles.get(agent_name, (agent_name or "Argus", cls.COLOR_MUTED))
 
         stripped = SlackFormatter.strip_decorative_emojis(raw_text or "")
+        # Split off the code-built Sources footer (src/utils/citations.py) to render it as small text.
+        sources_lines: List[str] = []
+        fm = re.search(
+            r"\n+\*(Sources|Retrieved, not cited in the answer)\*\n((?:\[\d+\].*(?:\n|$))+)\s*$", stripped
+        )
+        if fm:
+            sources_lines = [f"*{fm.group(1)}*"] + [l for l in fm.group(2).splitlines() if l.strip()]
+            stripped = stripped[: fm.start()]
         # Convert Slack-style <url|label> links into standard [label](url) for native `markdown` blocks
         md_text = re.sub(r"<(https?://[^|>]+)\|([^>]+)>", r"[\2](\1)", stripped)
         # Convert single-asterisk Slack bold (*Label:*) safely only when not already **bold**
@@ -1615,6 +1623,18 @@ class SlackCardBuilder:
             i += 1
 
         _flush_prose()
+
+        if sources_lines:
+            # One context element per ~2,800 chars (Slack caps an element at 3,000).
+            elements, buf = [], ""
+            for line in sources_lines:
+                if buf and len(buf) + len(line) + 1 > 2800:
+                    elements.append({"type": "mrkdwn", "text": buf})
+                    buf = ""
+                buf = f"{buf}\n{line}" if buf else line
+            if buf:
+                elements.append({"type": "mrkdwn", "text": buf})
+            blocks.append({"type": "context", "elements": elements[:10]})
 
         if extra_blocks:
             blocks.extend(extra_blocks)

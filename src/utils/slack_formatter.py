@@ -126,7 +126,8 @@ class SlackFormatter:
         cleaned = cls._EMOJI_PATTERN.sub("", text)
         # Clean up double spaces or leading spaces left behind after stripping emojis
         cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-        cleaned = re.sub(r"^([•◦]\s*)\s+", r"\1", cleaned, flags=re.MULTILINE)
+        # Exactly one space after a bullet (the old pattern deleted the only space: "•**Bold**")
+        cleaned = re.sub(r"^([•◦])[ \t]*", r"\1 ", cleaned, flags=re.MULTILINE)
         cleaned = re.sub(r"^\s+([*A-Za-z0-9`\[])", r"\1", cleaned, flags=re.MULTILINE)
         return cleaned
 

@@ -67,8 +67,12 @@ def cited_numbers(text: str, n_sources: int) -> List[int]:
 
 
 def _render(i: int, s: Dict[str, Any]) -> str:
-    label = s.get("label", "Source")
+    """`[i] Title · detail`, with only the title linked when there is a URL."""
     url = s.get("url") or ""
+    if s.get("title"):
+        title = f"<{url}|{s['title']}>" if url else s["title"]
+        return f"[{i}] {title}" + (f" · {s['detail']}" if s.get("detail") else "")
+    label = s.get("label", "Source")
     return f"[{i}] <{url}|{label}>" if url else f"[{i}] {label}"
 
 
