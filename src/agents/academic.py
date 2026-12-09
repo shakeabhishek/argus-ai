@@ -246,92 +246,16 @@ Your objectives:
         if fn_query_matches:
             return fn_query_matches[-1].strip()
 
-        # 1b. If user explicitly asks about a numbered/ordinal assignment, handout, or case
-        # (e.g. "assignment 1", "first assignment", "handout 2"), resolve that target instead of the previous thread's reading!
-        ordinal_map = {"first": "1", "1st": "1", "second": "2", "2nd": "2", "third": "3", "3rd": "3", "fourth": "4", "4th": "4", "fifth": "5", "5th": "5", "sixth": "6", "6th": "6", "seventh": "7", "7th": "7"}
-        explicit_assign = re.search(r"\b(assignment|handout|case|hw|homework)\s*#?\s*(\d+)\b", q_lower)
-        ordinal_assign = re.search(r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th)\s+(?:individual\s+|group\s+)?(assignment|handout|case|hw|homework)\b", q_lower)
-        if explicit_assign or ordinal_assign:
-            if explicit_assign:
-                kind = explicit_assign.group(1)
-                num = explicit_assign.group(2)
-            else:
-                num = ordinal_map.get(ordinal_assign.group(1), "1")
-                kind = ordinal_assign.group(2)
-            if "assignment" in kind or "hw" in kind or "homework" in kind:
-                return _match_indexed_filename(f"Assignment {num}")
-            if "handout" in kind:
-                return _match_indexed_filename(f"Handout #{num}")
+        # 1b. A numbered assignment/homework ("conceptual assignment 3", "HW2"): find it by number in folder and file names
+        assign_rel = self._find_assignment_file(query, context, target_course)
+        if assign_rel:
+            return Path(assign_rel).name
 
-        # 1c. If user asks about an exam / final exam / midterm in a known course, match the indexed exam doc (preferring actual FINAL_EXAM over notes upload/survey/practice test)
-        if target_course and any(w in q_lower for w in ["final exam", "exam", "midterm"]):
-            files_map = getattr(self.ingestor, "_state", {}).get("files", {})
-            course_tokens = [
-                t for t in re.findall(r"\b[a-zA-Z0-9]{4,}\b", target_course.lower())
-                if t not in {"fall", "2026", "fa2026", "emba", "course"}
-            ]
-            exam_candidates = []
-            for fp_str in files_map.keys():
-                fp_low = fp_str.lower()
-                fname = Path(fp_str).name
-                fn_low = fname.lower()
-                if "exam" in fn_low and (not course_tokens or any(ct in fp_low for ct in course_tokens)):
-                    if any(skip in fn_low for skip in ["test_exam", "proctorio_test", "notes_upload", "availability", "survey", "review_session", "practice", "sample", "exemption"]):
-                        continue
-                    exam_candidates.append(fname)
-            if exam_candidates:
-                for ec in exam_candidates:
-                    if "final_exam" in ec.lower():
-                        return ec
-                return exam_candidates[0]
-
-        # 2. If inside a thread, look for cited documents or explicit filenames in the thread context
-        if thread_ctx:
-            # Also check if a recent user message in the thread asked for a numbered/ordinal assignment/handout
-            thread_user_lines = [line for line in thread_ctx.split("\n") if line.strip().startswith("User:")]
-            for uline in reversed(thread_user_lines):
-                ul_low = uline.lower()
-                exp_m = re.search(r"\b(assignment|handout|case|hw|homework)\s*#?\s*(\d+)\b", ul_low)
-                ord_m = re.search(r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th)\s+(?:individual\s+|group\s+)?(assignment|handout|case|hw|homework)\b", ul_low)
-                if exp_m or ord_m:
-                    num = exp_m.group(2) if exp_m else ordinal_map.get(ord_m.group(1), "1")
-                    kind = exp_m.group(1) if exp_m else ord_m.group(2)
-                    if "assignment" in kind or "hw" in kind or "homework" in kind:
-                        return _match_indexed_filename(f"Assignment {num}")
-                    if "handout" in kind:
-                        return _match_indexed_filename(f"Handout #{num}")
-
-            # Check structured citations next: [Course | Filename.pdf | Slide X] (prefer most recent citation)
-            citation_matches = re.findall(r"\[[^|\]]+\|\s*([^|\]]+\.(?:pdf|md|pptx|docx|txt))\s*\|[^\]]+\]", thread_ctx, re.IGNORECASE)
-            if citation_matches:
-                pdf_cites = [c.strip() for c in citation_matches if c.strip().lower().endswith(".pdf")]
-                if pdf_cites:
-                    return pdf_cites[-1]
-                return citation_matches[-1].strip()
-
-            fn_matches = re.findall(r"[\w\s\#\&\-–—,._()]+\.(?:pdf|md|pptx|docx|txt)", thread_ctx, re.IGNORECASE)
-            if fn_matches:
-                pdf_fns = [f.strip() for f in fn_matches if f.strip().lower().endswith(".pdf")]
-                if pdf_fns:
-                    return pdf_fns[-1]
-                return fn_matches[-1].strip()
-
-            # Look for prominent reading keywords / titles in thread context
-            known_readings = [
-                ("Schultz", "Session 3_ Starbucks I_ Schultz, Pour Your Heart Into It (excerpt).pdf"),
-                ("Starbucks", "Session 3_ Starbucks I_ Schultz, Pour Your Heart Into It (excerpt).pdf"),
-                ("Pour Your Heart Into It", "Session 3_ Starbucks I_ Schultz, Pour Your Heart Into It (excerpt).pdf"),
-                ("Accidental Empires", "Session 2: Microsoft: Cringely, Accidental Empires (excerpt); Gates, The Road Ahead (excerpt); Wallace + Erickson, Hard Drive (excerpt) .pdf"),
-                ("The Road Ahead", "Session 2: Microsoft: Cringely, Accidental Empires (excerpt); Gates, The Road Ahead (excerpt); Wallace + Erickson, Hard Drive (excerpt) .pdf"),
-                ("Gates", "Session 2: Microsoft: Cringely, Accidental Empires (excerpt); Gates, The Road Ahead (excerpt); Wallace + Erickson, Hard Drive (excerpt) .pdf"),
-                ("Dawn Hudson", "Session 4_Dawn Hudson_230401_8.5.22_SAMPLE.pdf"),
-                ("23andMe", "23andMe"),
-                ("KV Cache", "lecture_04_kv_cache_and_paged_attention.md"),
-                ("Raft", "lecture_03_consensus_and_raft.md"),
-            ]
-            for kw, target in known_readings:
-                if kw.lower() in thread_ctx.lower() or kw.lower() in q_lower:
-                    return target
+        # 2. A follow-up that points back ("this", "slide 31") means the document cited earlier in the thread
+        if thread_ctx and self._points_back(query):
+            cited = self._thread_cited_document(thread_ctx, target_course)
+            if cited:
+                return cited
 
         return None
 
@@ -350,74 +274,86 @@ Your objectives:
             pass
         return courses
 
-    def _resolve_target_course(self, query: str, context: Optional[Dict[str, Any]]) -> Optional[str]:
-        """Resolves the active course using LLM-selected course_hint first, then dynamic indexed course matching."""
-        import re
+    _POINTS_BACK = re.compile(r"\b(this|that|these|those|it|above|same|slide\s+\d+|page\s+\d+|section\s+\d+)\b", re.IGNORECASE)
 
-        # 0. Prefer exact canonical course chosen by the LLM tool router!
-        if context and context.get("_llm_target_course"):
-            hint = str(context["_llm_target_course"]).strip()
-            if hint:
-                indexed = self._get_indexed_courses()
-                norm_h = re.sub(r"[^a-z0-9]+", " ", hint.lower()).strip()
-                # Exact or substring match against real indexed courses
-                for ic in indexed:
-                    norm_ic = re.sub(r"[^a-z0-9]+", " ", ic.lower()).strip()
-                    if norm_h == norm_ic or norm_h in norm_ic or norm_ic in norm_h:
-                        return ic
-                # Token overlap against real indexed courses
-                h_toks = {t for t in norm_h.split() if len(t) >= 3 and t not in {"class", "course", "the", "for", "and"}}
-                best_ic, best_ratio = None, 0.0
-                for ic in indexed:
-                    ic_toks = set(re.sub(r"[^a-z0-9]+", " ", ic.lower()).split())
-                    if h_toks:
-                        ratio = len(h_toks & ic_toks) / len(h_toks)
-                        if ratio > best_ratio:
-                            best_ratio = ratio
-                            best_ic = ic
-                if best_ic and best_ratio >= 0.5:
-                    return best_ic
+    def _points_back(self, query: str) -> bool:
+        return bool(self._POINTS_BACK.search(query or ""))
 
-        thread_ctx = ""
-        if context:
-            thread_ctx = f"{(context.get('thread_context') or '')} {(context.get('thread_history') or '')}".strip()
-
-        norm_query = query.replace("’", "'").replace("‘", "'")
-        norm_thread = thread_ctx.replace("’", "'").replace("‘", "'")
-
-        clean_q = re.sub(r"\b(?:and\s+)?(?:not|instead\s+of|rather\s+than)\s+[a-zA-Z0-9\s&'\-]+$", "", norm_query.strip(), flags=re.IGNORECASE)
-        q_pos_lower = clean_q.lower()
-        combined = f"{clean_q}\n{norm_thread}"
-        c_lower = combined.lower()
-
-        course_aliases = [
-            (["gen ai for business", "genai for business", "generative ai for business", "korst", "sliman", "ben sliman"], "Generative AI for Business  Jeremy Korst  Malek Ben Sliman  FA2026"),
-            (["financial planning", "fp&a", "fpa", "baldenius", "overhead", "oh rate", "cost allocation", "normal costing"], "EMBA Financial Planning   Analysis  Tim Baldenius  FA2026"),
-            (["corporate innovator", "napoleon", "duggan"], "Corporate Innovator  formerly Napoleon s Glance   William Duggan  FA2026"),
-            (["4701", "artificial intelligence", "ai class", "ai course", "ai assignment", "ai homework", "ai exam", "the ai ", "ansaf", "gofai", "expectiminimax"], "COMSW 4701: 001 2026 3 - ARTIFICIAL INTELLIGENCE"),
-            (["foundations of ai", "business analytics ii"], "Business Analytics II  Foundations of AI  Daniel Guetta  FA2026"),
-            (["business analytics iii", "business analytics 3", "daniel guetta", "guetta", "modern ai", "deep learning"], "Business Analytics III  Modern AI  Deep Learning  and Generative AI  Daniel Guetta  FA2026"),
-            (["4000", "prof development", "leadership"], "ENGIE 4000: 016 2025 3 - PROF DEVELOPMENT LEADERSHIP"),
-            (["robotics studio", "robotics"], "ROBOTICS STUDIO  Fall 2026"),
-            (["tech ethics", "lasala", "jeremy ney"], "Tech Ethics  Christopher LaSala Jeremy Ney  FA2026"),
-            (["managerial decision", "brockner"], "Managerial Decision Making  Full-Term   Joel Brockner  FA2026"),
-            (["leader's voice", "leaders voice", "leader s voice", "aspel", "tlv"], "The Leader s Voice  Communication Skills for Leading Organizations  Brad Aspel  FA2026"),
-        ]
-        for keywords, canonical_course in course_aliases:
-            if any(kw in q_pos_lower for kw in keywords):
-                return canonical_course
-        for keywords, canonical_course in course_aliases:
-            if any(kw in c_lower for kw in keywords):
-                return canonical_course
-
-        if thread_ctx:
-            cit_courses = re.findall(r"\[([^|\]]+)\|\s*[^|\]]+\|\s*[^\]]+\]", thread_ctx)
-            for cc in cit_courses:
-                cc_clean = cc.strip()
-                if cc_clean and cc_clean.lower() not in ["readings", "class 1", "class 2", "class 3", "class 4", "class 5", "class 6", "02 handouts", "03 cases", "04 assignments"]:
-                    return cc_clean
-
+    def _thread_cited_document(self, thread_ctx: str, target_course: Optional[str]) -> Optional[str]:
+        """Filename of the first source in the most recent Sources list Argus posted in the thread
+        ("[1] <url|Title> · detail" or "[1] Title · detail"), matched back to an indexed file."""
+        blocks = re.split(r"\*?(?:Sources|Retrieved, not cited in the answer)\*?\s*\n", thread_ctx)
+        if len(blocks) < 2:
+            return None
+        first = re.search(r"^\s*(?:\[\d+\])+\s*(?:<[^|>]+\|([^>]+)>|([^·\n]+))", blocks[-1], re.MULTILINE)
+        if not first:
+            return None
+        title = (first.group(1) or first.group(2) or "").strip()
+        want = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
+        if not want:
+            return None
+        folders = set(self._course_folders(target_course)) if target_course else set()
+        for rel in getattr(self.ingestor, "_state", {}).get("files", {}):
+            if folders and rel.split("/", 1)[0] not in folders:
+                continue
+            stem = re.sub(r"[^a-z0-9]+", " ", Path(rel).stem.lower()).strip()
+            if want and (want == stem or stem.endswith(" " + want) or want in stem):
+                return Path(rel).name
         return None
+
+    def _term_in_other_courses(self, term: str, folder: str) -> bool:
+        """Whether a word also appears in file names outside a course (then it doesn't single that course out)."""
+        t = term.lower()
+        return any(
+            t in Path(k).name.lower()
+            for k in getattr(self.ingestor, "_state", {}).get("files", {})
+            if "/" in k and k.split("/", 1)[0] != folder
+        )
+
+    def _course_by_retrieval(self, query: str, among: Optional[List[str]] = None) -> Optional[str]:
+        """Course folder the query's best matches come from. Among a tie, the best-scoring one; otherwise only
+        when one course clearly dominates the top results (a topic question with no course named)."""
+        hits = self.vector_store.search(query, domain="academic", course_folders=among, limit=12)
+        votes: Dict[str, float] = {}
+        for h in hits[:10]:
+            f = (h.get("payload") or {}).get("course_folder")
+            if f:
+                votes[f] = votes.get(f, 0.0) + float(h.get("score", 0.0))
+        if not votes:
+            return None
+        best = max(votes, key=votes.get)
+        if among:
+            return best
+        return best if votes[best] >= 0.6 * sum(votes.values()) else None
+
+    def _resolve_target_course(self, query: str, context: Optional[Dict[str, Any]]) -> Optional[str]:
+        """The course a request is about, as its display name (None when it can't be told)."""
+        return self._resolve_course(query, context)[0]
+
+    def _resolve_course(self, query: str, context: Optional[Dict[str, Any]]):
+        """(course display name or None, inferred).
+
+        In order: the router's pick; a course the request names (initials, code, instructor, title words; see
+        services/course_registry.py); one named in the thread (Argus's own Sources lines name courses);
+        then retrieval, which settles ties among named candidates or guesses for topic-only questions.
+        inferred=True means guessed from content only: callers should prefer it, not restrict to it."""
+        reg = self.ingestor.registry()
+        hint = (context or {}).get("_llm_target_course")
+        if hint:
+            f = reg.folder(hint) or reg.match(str(hint))
+            if f:
+                return reg.name(f), False
+
+        cands = reg.candidates(query or "")
+        thread = f"{(context or {}).get('thread_context') or ''}\n{(context or {}).get('thread_history') or ''}"
+        if not cands and context:
+            cands = reg.candidates(thread[-1500:])
+        if len(cands) == 1:
+            # Named, unless the only evidence is a short generic word ("AI"): then a preference, not a filter.
+            text = query if reg.candidates(query or "") else thread[-1500:]
+            return reg.name(cands[0]), not reg.is_strong(text, cands[0], lambda t: self._term_in_other_courses(t, cands[0]))
+        f = self._course_by_retrieval(query, cands or None)
+        return (reg.name(f), not cands) if f else (None, True)
 
     def answer_coursework_question(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Retrieves grounded slide chunks from Qdrant and generates a cited Socratic response."""
@@ -425,14 +361,10 @@ Your objectives:
         from datetime import datetime
         from zoneinfo import ZoneInfo
 
-        target_course = self._resolve_target_course(user_prompt, context)
+        target_course, course_inferred = self._resolve_course(user_prompt, context)
         target_doc = self._resolve_target_document(user_prompt, context, target_course=target_course)
-        # Pin a document only when the user (or the thread) names it. An inferred guess, e.g. "the file with
-        # 'exam' in its name", gets a large ranking bonus and crowds out newer material on the same topic.
-        named_in = f"{user_prompt}\n{(context or {}).get('thread_context') or ''}".lower()
-        if target_doc and Path(target_doc).stem.lower().replace("_", " ") not in named_in.replace("_", " ") \
-                and target_doc.lower() not in named_in:
-            target_doc = None
+        # target_doc is pinned only when named: a filename in the request, a numbered assignment, or a follow-up
+        # pointing back at a cited source. Inferred guesses get a large ranking bonus and crowd out the rest.
         p_low = user_prompt.lower()
         is_schedule_or_due_query = any(
             w in p_low for w in ["due", "deadline", "when", "schedule", "next", "upcoming", "exam", "homework", "assignment", "hw", "date"]
@@ -448,17 +380,8 @@ Your objectives:
         else:
             self.report_status(context, f"Searching CourseWorks index...")
 
-        expanded_prompt = re.sub(
-            r"\b([A-Z]{3,4})\b",
-            lambda m: f"{m.group(1)} {'-'.join(m.group(1))}",
-            user_prompt,
-        )
+        expanded_prompt = user_prompt
         search_query = f"{expanded_prompt} {target_doc}" if target_doc else expanded_prompt
-        if is_schedule_or_due_query:
-            if "exam" in p_low or "midterm" in p_low:
-                search_query = f"{search_query} Final Exam date window schedule Due Date"
-            else:
-                search_query = f"{search_query} syllabus HW release and due dates Due date Homework Assignment"
         # Do NOT prepend the 10-word canonical course name into search_query when target_course
         # is already passed as a Qdrant payload filter — otherwise course-title tokens swamp the topic tokens!
 
@@ -482,30 +405,24 @@ Your objectives:
             target_filename=target_doc,
             target_course=target_course,
             prefer_recent=is_schedule_or_due_query,
+            course_inferred=course_inferred,
         )
 
-        # If asking about deadlines/schedule for a course and syllabus_overview.md exists, ensure its substantive schedule chunks are included
-        if is_schedule_or_due_query and target_course and not target_doc:
-            syl_results = self.ingestor.search_academic(
-                f"{target_course} HW release and due dates Conceptual P1 P2 Coding C1 C2 Exam Due date schedule",
-                limit=4,
-                target_filename="syllabus_overview.md",
-                target_course=target_course,
-            )
-            seen_keys = {(r.get("citation"), r.get("text", "")[:100]) for r in results}
-            substantive_syl = [
-                sr for sr in syl_results
-                if len((sr.get("text") or "").strip()) >= 100
-            ]
-            for sr in substantive_syl[:2]:
-                sr_key = (sr.get("citation"), sr.get("text", "")[:100])
-                if sr_key not in seen_keys:
-                    # Insert after top 2 primary hits unless it is the HW schedule table
-                    if "hw release and due dates" in (sr.get("text") or "").lower():
-                        results.insert(0, sr)
-                    else:
+        # Schedules live in syllabi: for date/deadline questions also search this course's syllabus files
+        # (whatever they're called) with the question as asked.
+        if is_schedule_or_due_query and target_course and not target_doc and not course_inferred:
+            folders = set(self._course_folders(target_course))
+            syllabi = sorted({
+                Path(k).name for k in self.ingestor._state.get("files", {})
+                if k.split("/", 1)[0] in folders and "syllabus" in Path(k).name.lower()
+            })
+            seen_keys = {(r.get("filename"), r.get("text", "")[:100]) for r in results}
+            for syl in syllabi[:3]:
+                for sr in self.ingestor.search_academic(search_query, limit=2, target_filename=syl, target_course=target_course):
+                    k = (sr.get("filename"), sr.get("text", "")[:100])
+                    if sr.get("filename") == syl and len((sr.get("text") or "").strip()) >= 100 and k not in seen_keys:
                         results.append(sr)
-                    seen_keys.add(sr_key)
+                        seen_keys.add(k)
             results = results[:8]
 
         # Only when the index holds NO course material at all (first run) is it worth syncing
@@ -955,20 +872,10 @@ Your objectives:
                   "folder", "inside", "called", "check", "please", "questions", "question", "argus", "course", "from"}
 
     def _course_folders(self, target_course: Optional[str]) -> List[str]:
-        """Top-level course folders (as in the ingest state) that best match a course name."""
-        files = getattr(self.ingestor, "_state", {}).get("files", {})
-        folders = sorted({k.split("/", 1)[0] for k in files if "/" in k})
-        norm = lambda s: " ".join(str(s or "").split()).lower()
-        exact = [f for f in folders if norm(self.ingestor.clean_course_name(f)) == norm(target_course)]
-        if exact:
-            return exact
-        tokens = [t for t in re.findall(r"[a-z0-9]{4,}", (target_course or "").lower())
-                  if t not in {"fall", "2026", "fa2026", "emba", "course", "coursework"}]
-        if not tokens:
-            return []
-        scored = [(sum(t in f.lower() for t in tokens), f) for f in folders]
-        top = max((s for s, _ in scored), default=0)
-        return [f for s, f in scored if s == top and s > 0]
+        """Course folders for a course name (exactly one, or the registry's candidates when the name is loose)."""
+        reg = self.ingestor.registry()
+        f = reg.folder(target_course)
+        return [f] if f else reg.candidates(target_course or "")
 
     def _find_assignment_file(self, user_prompt: str, context: Optional[Dict[str, Any]],
                               target_course: Optional[str]) -> Optional[str]:
@@ -1742,8 +1649,8 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
             context=context,
             extra_instructions=(
                 f"Available Indexed Courses (pick the EXACT matching name for `course_hint` when a course is referenced):\n{courses_list_str}\n\n"
-                "- Carefully distinguish similar course names! For example, 'Gen AI for business' is "
-                "'Generative AI for Business  Jeremy Korst  Malek Ben Sliman  FA2026', NOT 'Business Analytics III'.\n"
+                "- Course names may be abbreviated (initials such as 'BA3', short forms such as 'Gen AI', course codes, "
+                "instructor names). Pick the course whose full name matches the abbreviation best.\n"
                 "- If the user asks about a SPECIFIC course's exam, assignment, syllabus, presentation, announcement details, or concept, ALWAYS pick `answer_coursework_question` and populate `course_hint` with the EXACT course name from the list above.\n"
                 "- Only pick `view_deadlines` when asking for a global deadline overview across courses.\n"
                 "- If the user asks to solve an assignment/homework/case, ALWAYS pick `propose_assignment_solve`.\n"

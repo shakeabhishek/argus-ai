@@ -344,6 +344,7 @@ class AcademicIngestor:
 
                         metadata = {
                             "course": course_name,
+                            "course_folder": reg_key.split("/", 1)[0],
                             "filename": file_path.name,
                             "page": page_label,
                             "doc_type": doc_type,
@@ -436,10 +437,7 @@ class AcademicIngestor:
         course_stop = set()
         if exclude_course:
             course_stop = set(re.findall(r"\b[a-z0-9]{2,}\b", exclude_course.lower()))
-            # Also ignore common abbreviations of course words like "gen" for "generative"
-            if "generative" in course_stop:
-                course_stop.add("gen")
-                course_stop.add("genai")
+            course_stop |= self.registry().course_terms(query, self.registry().folder(exclude_course))
 
         raw_tokens = re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query.lower())
         q_tokens = []
@@ -470,7 +468,7 @@ class AcademicIngestor:
             # Simple plural/singular stem (e.g. 'presentations' -> 'presentation', 'exams' -> 'exam')
             stem = token[:-1] if (len(token) >= 5 and token.endswith("s") and not token.endswith("ss")) else token
             in_body = (token in t_lower or stem in t_lower or token in t_no_hyphen or token in p_lower or stem in p_lower)
-            in_fn = (token in fn_lower or stem in fn_lower)
+            in_fn = (token in fn_lower or stem in fn_lower or token.replace("-", " ") in fn_lower)
             if in_body:
                 matched_weight += weight
             if in_fn:
@@ -501,6 +499,78 @@ class AcademicIngestor:
 
         return min(1.0, bonus)
 
+    def registry(self):
+        """Course registry over the indexed course folders (rebuilt when the set of folders changes)."""
+        from src.services.course_registry import CourseRegistry
+
+        folders = frozenset(k.split("/", 1)[0] for k in self._state.get("files", {}) if "/" in k)
+        if getattr(self, "_registry_key", None) != folders:
+            self._registry = CourseRegistry(folders, clean_name=self.clean_course_name)
+            self._registry_key = folders
+        return self._registry
+
+    def _filename_candidates(self, query: str, course_folders: Optional[List[str]]) -> List[str]:
+        """Files whose names contain a distinctive word of the query (rare across filenames): a lexical
+        candidate source next to dense search, for names like "7553BattilanaCasciaroNotes.docx"."""
+        files = [k for k in self._state.get("files", {}) if "/" in k and self._state["files"][k].get("doc_ids")]
+        if course_folders:
+            files = [k for k in files if k.split("/", 1)[0] in course_folders]
+        names = {k: Path(k).name.lower() for k in files}
+        words = {k: set(re.split(r"[^a-z0-9]+", n)) for k, n in names.items()}
+        spaced = {k: " ".join(re.split(r"[^a-z0-9]+", n)) for k, n in names.items()}
+        q_low = query.lower()
+        out: List[str] = []
+
+        def rare(hits: List[str]) -> bool:  # distinct names, so copies in an "unfiled/" folder don't count twice
+            return 0 < len({Path(h).name for h in hits}) <= 8
+
+        for tok in set(re.findall(r"[a-z][a-z0-9]{2,}", q_low)) - self._NAME_QUERY_STOP:
+            # Long words match anywhere ("battilana" in "7553BattilanaCasciaroNotes"); short ones as whole words ("era")
+            hits = [k for k, n in names.items() if tok in n] if len(tok) >= 5 else [k for k in names if tok in words[k]]
+            if rare(hits):
+                out += [Path(h).name for h in hits if Path(h).name not in out]
+        for compound in re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)+", q_low):  # "pe-vc" vs "PE-VC_Resumes.pdf"
+            phrase = compound.replace("-", " ")
+            hits = [k for k in names if f" {phrase} " in f" {spaced[k]} "]
+            if rare(hits):
+                out += [Path(h).name for h in hits if Path(h).name not in out]
+        for word, num in self._numbered_refs(query):
+            hits = [k for k, n in names.items() if self._number_after(n, word) == {num}]
+            if 0 < len(hits) <= 4:
+                out += [Path(h).name for h in hits if Path(h).name not in out]
+        return out[:10]
+
+    def _name_match(self, query: str, filename: str) -> float:
+        """Share of the query's content words found in the file name: high for "Babelton Cloud exercise"."""
+        toks = [t for t in re.findall(r"[a-z][a-z0-9]{2,}", query.lower()) if t not in self._NAME_QUERY_STOP]
+        if not toks:
+            return 0.0
+        name = re.sub(r"[^a-z0-9]+", " ", filename.lower())
+        squashed = name.replace(" ", "")
+        return sum(1 for t in toks if t in name or t in squashed) / len(toks)
+
+    _REF_STOP = {"the", "and", "for", "with", "top", "last", "first", "next", "past", "page", "slide"}
+    _NAME_QUERY_STOP = {
+        "what", "whats", "when", "where", "which", "who", "why", "how", "the", "and", "for", "with", "about", "from",
+        "this", "that", "does", "did", "say", "said", "tell", "explain", "summarize", "tips", "class", "course",
+        "lecture", "slides", "notes", "reading", "assignment", "homework", "pdf", "doc", "file", "are", "you", "can",
+        "our", "your", "mine", "please", "help", "give", "show", "week", "session", "case", "paper",
+    }
+
+    @classmethod
+    def _numbered_refs(cls, query: str) -> List[tuple]:
+        """("lecture", 18) from "lecture 18", ("hw", 2) from "HW02": numbered references in a request."""
+        refs = []
+        for w, n in re.findall(r"\b([a-z]{2,})\s*#?\s*0*(\d{1,3})\b", (query or "").lower()):
+            if w not in cls._REF_STOP:
+                refs.append((w, int(n)))
+        return refs
+
+    @staticmethod
+    def _number_after(name: str, word: str) -> set:
+        """Numbers that directly follow `word` in a filename ("UIUX25 Lecture 18.pdf", "assignment_HW02_")."""
+        return {int(n) for n in re.findall(rf"{re.escape(word)}[\s_#\-]*0*(\d{{1,3}})(?!\d)", name.lower())}
+
     @staticmethod
     def document_date(filename: str):
         """Post date carried in an exported file's name (announcement_2026-12-08_..., discussion_..., page_...)."""
@@ -520,6 +590,8 @@ class AcademicIngestor:
         target_filename: Optional[str] = None,
         target_course: Optional[str] = None,
         prefer_recent: bool = False,
+        course_folders: Optional[List[str]] = None,
+        course_inferred: bool = False,
     ) -> List[Dict[str, Any]]:
         """Two-stage hybrid retrieval & reranker pipeline across academic course materials.
 
@@ -531,6 +603,18 @@ class AcademicIngestor:
         Stage 2: Cross-Feature Reranking combining Dense Semantic Score, Lexical/BM25 Overlap,
                  Metadata Alignment, Target Course Matching, and Target Document Matching.
         """
+        # Course identity is the course folder (exact). target_course may be a folder or a display name.
+        reg = self.registry()
+        if not course_folders and target_course:
+            f = reg.folder(target_course)
+            course_folders = [f] if f else None
+        course_folders = list(course_folders) if course_folders else None
+        # A course the user named restricts results; one only guessed from content just nudges them.
+        course_prior: Optional[List[str]] = None
+        if course_inferred and course_folders:
+            course_prior, course_folders = course_folders, None
+        expand_folders = course_folders or course_prior
+
         # Stage 1: Candidate Expansion
         fetch_limit = max(limit * 4, candidate_pool)
         candidates = self.vector_store.search(query=query, domain="academic", limit=fetch_limit)
@@ -542,10 +626,10 @@ class AcademicIngestor:
                 query=query,
                 domain="academic",
                 filename=target_filename,
-                course=target_course,
+                course_folders=course_folders,
                 limit=fetch_limit * 3,
             )
-            if not filtered_fn_cands and target_course:
+            if not filtered_fn_cands and course_folders:
                 filtered_fn_cands = self.vector_store.search(
                     query=query,
                     domain="academic",
@@ -564,9 +648,9 @@ class AcademicIngestor:
                     candidates.append(tc)
                     seen_ids.add(tc.get("id"))
 
-        if target_course:
-            # Build a focused topic-only query (strip stopwords & course-title tokens) so dense vector search
-            # inside target_course targets the actual topic (e.g. "final presentations") instead of "Welcome to <Course>"
+        if expand_folders:
+            # Topic-only query: drop the words that just name the course, so dense search inside the course
+            # looks for the actual topic ("final presentations") rather than the course's welcome page.
             stop_w = {
                 "what", "when", "where", "who", "why", "how", "which", "did", "does", "do",
                 "is", "are", "was", "were", "the", "a", "an", "of", "to", "in", "on", "for",
@@ -574,55 +658,43 @@ class AcademicIngestor:
                 "class", "course", "professor", "prof", "teacher", "instructor", "say", "said",
                 "tell", "me", "please", "can", "you", "there", "any", "have", "has",
             }
-            c_toks = set(re.findall(r"\b[a-z0-9]{2,}\b", target_course.lower()))
-            if "generative" in c_toks:
-                c_toks.update({"gen", "genai"})
-            topic_tokens = [t for t in re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query) if t.lower() not in stop_w and t.lower() not in c_toks]
+            naming = set()
+            for f in expand_folders:
+                naming |= reg.course_terms(query, f)
+            topic_tokens = [t for t in re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query)
+                            if t.lower() not in stop_w and t.lower() not in naming]
             topic_query = " ".join(topic_tokens).strip() or query
 
-            filtered_course_cands = self.vector_store.search(
-                query=topic_query,
-                domain="academic",
-                course=target_course,
-                limit=max(fetch_limit * 5, 100),
-            )
-            for cc in filtered_course_cands:
-                if cc.get("id") not in seen_ids:
-                    candidates.append(cc)
-                    seen_ids.add(cc.get("id"))
+            for q_variant, lim in ((topic_query, max(fetch_limit * 5, 100)), (f"announcement {topic_query}", max(fetch_limit * 3, 60))):
+                for cc in self.vector_store.search(query=q_variant, domain="academic", course_folders=expand_folders, limit=lim):
+                    if cc.get("id") not in seen_ids:
+                        candidates.append(cc)
+                        seen_ids.add(cc.get("id"))
 
-            if any(w in query.lower() for w in ["announce", "professor", "prof", "say", "said", "presentation", "final", "exam", "deadline", "logistics", "format", "project", "update"]):
-                ann_cands = self.vector_store.search(
-                    query=f"announcement {topic_query}",
-                    domain="academic",
-                    course=target_course,
-                    limit=max(fetch_limit * 3, 60),
-                )
-                for ac in ann_cands:
-                    if ac.get("id") not in seen_ids:
-                        candidates.append(ac)
-                        seen_ids.add(ac.get("id"))
-
-            course_candidates = self.vector_store.search(query=f"{target_course} {topic_query}", domain="academic", limit=fetch_limit)
-            for cc in course_candidates:
-                if cc.get("id") not in seen_ids:
-                    candidates.append(cc)
-                    seen_ids.add(cc.get("id"))
+        # Lexical candidate source: files named with a distinctive query word. These always reach the
+        # cross-encoder (a one-line caption like "System diagram for ERA" scores low in the first stage).
+        must_rerank = set()
+        for fn in self._filename_candidates(query, course_folders):
+            if target_filename and fn == target_filename:
+                continue
+            for fc in self.vector_store.search(query=query, domain="academic", filename=fn, course_folders=course_folders, limit=6):
+                must_rerank.add(fc.get("id"))
+                if fc.get("id") not in seen_ids:
+                    candidates.append(fc)
+                    seen_ids.add(fc.get("id"))
 
         if not candidates:
             return []
 
         # Stage 2: Cross-Feature Reranking
         scored_candidates = []
+        # Numbered references, except ones that just name the course ("BA3" is a course, not item 3 of "ba")
+        naming_terms = set()
+        for f in (course_folders or course_prior or []):
+            naming_terms |= reg.course_terms(query, f)
+        numbered = [(w, n) for w, n in self._numbered_refs(query) if f"{w}{n}" not in naming_terms and w not in naming_terms]
         clean_target = target_filename.lower().strip() if target_filename else ""
         clean_course = target_course.lower().strip() if target_course else ""
-
-        generic_subfolder_names = {
-            "readings", "reading materials", "lectures", "recitations",
-            "01 classes", "02 handouts", "03 cases", "04 assignments",
-            "class 1", "class 2", "class 3", "class 4", "class 5", "class 6",
-            "c1", "c2", "p1", "p2",
-        }
 
         for c in candidates:
             payload = c.get("payload", {})
@@ -634,13 +706,8 @@ class AcademicIngestor:
             doc_type = payload.get("doc_type", "notes")
             file_path_str = payload.get("file_path", "")
 
-            # Recover canonical course name from file_path if stored course is a generic subfolder
-            if course.lower().strip() in generic_subfolder_names and file_path_str:
-                for part in Path(file_path_str).parts:
-                    cleaned_part = self.clean_course_name(part)
-                    if any(k in cleaned_part.lower() for k in ["financial planning", "corporate innovator", "4701", "business analytics", "career management", "4000", "python"]):
-                        course = cleaned_part
-                        break
+            folder = payload.get("course_folder") or ""
+            course = reg.name(folder) or course
 
             lexical_score = self._compute_lexical_overlap(
                 query,
@@ -657,11 +724,13 @@ class AcademicIngestor:
             t_lower = text.lower()
             q_low = query.lower()
             stripped_len = len(text.strip())
+            # Thin chunks (a lone heading, an image with no text) rank lower in the first stage. The cross-encoder
+            # stage drops this: it judges a short caption on what it says.
+            thin_penalty = 0.0
             if stripped_len < 15 or "contains visual diagrams or images with no extractable text" in t_lower:
-                target_bonus -= 0.6
+                thin_penalty = 0.6
             elif stripped_len < 95 and not re.search(r"\b\d{1,2}/\d{1,2}\b|\b202\d-\d{2}-\d{2}\b", text):
-                # Penalize 1-line stub heading sections (e.g. "## Syllabus") so substantive paragraphs win
-                target_bonus -= 0.45
+                thin_penalty = 0.45
             if clean_target:
                 if clean_target in fn_lower or fn_lower in clean_target:
                     target_bonus += 1.5
@@ -670,55 +739,32 @@ class AcademicIngestor:
                     if target_tokens and any(tok in fn_lower for tok in target_tokens):
                         target_bonus += 1.0
 
-            # Schedule / Upcoming Assignment & Exam Bonus
-            if "exam" in q_low and "exam" in fn_lower:
-                target_bonus += 0.9
-                if "final_exam" in fn_lower or "final exam" in t_lower:
-                    target_bonus += 0.5
-            if any(w in q_low for w in ["next", "upcoming", "due", "deadline", "when"]):
-                if "hw release and due dates" in t_lower or ("| conceptual |" in t_lower and "| coding |" in t_lower):
-                    target_bonus += 1.4
-                if any(curr in fn_lower for curr in ["c3", "p3", "c4", "p4", "c5", "final_exam"]):
-                    target_bonus += 0.6
-                if not any(past_q in q_low for past_q in ["c1", "p1", "hw0", "hw 1", "homework 1", "assignment 1", "first assignment"]):
-                    if any(past_fn in fn_lower for past_fn in ["c1.pdf", "p1.pdf", "hw0_", "solutions.pdf", "homework_1", "homework_2"]):
-                        target_bonus -= 0.7
-
             # Announcement Relevance Boost (professors post exam rules, presentation logistics, deadlines here)
             is_announcement = (doc_type == "announcement") or ("announcement" in fn_lower)
             if is_announcement:
                 if any(w in q_low for w in ["announce", "announced", "announcement", "professor say", "prof say", "say about", "said about", "presentation", "logistics", "format", "instruction", "requirement", "exam", "deadline", "update", "recap", "office hour"]):
                     target_bonus += 0.85
 
-            # Target Course Match Bonus / Strict Off-Course Penalty
-            if clean_course:
-                course_lower = course.lower()
-                fp_lower = file_path_str.lower()
-                # Normalize punctuation/extra spaces for exact course comparison
-                norm_target_c = re.sub(r"[^a-z0-9]+", " ", clean_course).strip()
-                norm_cand_c = re.sub(r"[^a-z0-9]+", " ", course_lower).strip()
-                norm_fp = re.sub(r"[^a-z0-9]+", " ", fp_lower).strip()
+            # Course: exact folder identity when named; a small nudge when only inferred
+            if course_folders:
+                target_bonus += 1.8 if folder in course_folders else -1.8
+            elif course_prior and folder in course_prior:
+                target_bonus += 0.3
 
-                generic_stop = {"fall", "2026", "2025", "fa2026", "emba", "course", "class", "business", "generative", "modern", "management", "design", "systems", "section", "term", "full", "half"}
-                distinct_tokens = [t for t in re.findall(r"\b[a-z0-9]{4,}\b", norm_target_c) if t not in generic_stop]
+            # Numbered references: "lecture 18" wants Lecture 18, not Lecture 1
+            for word, num in numbered:
+                after = self._number_after(filename, word)
+                if after:
+                    target_bonus += 0.8 if num in after else -0.6
 
-                if norm_target_c and (norm_target_c == norm_cand_c or norm_target_c in norm_cand_c or norm_target_c in norm_fp):
-                    target_bonus += 1.8
-                elif distinct_tokens:
-                    hits_cnt = sum(1 for t in distinct_tokens if t in norm_cand_c or t in norm_fp)
-                    if hits_cnt / len(distinct_tokens) >= 0.5:
-                        target_bonus += 1.4
-                    else:
-                        target_bonus -= 1.8
-                else:
-                    target_bonus -= 1.8
-
-            rerank_score = (0.50 * dense_score) + (0.35 * lexical_score) + (0.15 * metadata_score) + target_bonus
             doc_date = self.document_date(filename)
+            recency = 0.0
             if prefer_recent and doc_date:
                 age_days = (datetime.now().date() - doc_date).days
                 # Newest dated material scores highest; posts 3+ weeks old get almost nothing.
-                rerank_score += 0.3 * math.exp(-max(age_days, 0) / 10.0)
+                recency = 0.3 * math.exp(-max(age_days, 0) / 10.0)
+            rerank_score = (0.50 * dense_score) + (0.35 * lexical_score) + (0.15 * metadata_score) + target_bonus \
+                - thin_penalty + recency
 
             citation = f"[{course} | {filename} | {page}]"
             scored_candidates.append({
@@ -736,10 +782,35 @@ class AcademicIngestor:
                 "metadata_score": round(metadata_score, 4),
                 "target_bonus": round(target_bonus, 4),
                 "doc_date": doc_date.isoformat() if doc_date else "",
+                "_recency": recency,
+                "_must": c.get("id") in must_rerank,
             })
 
-        # Sort descending by rerank score
+        # Identical passages (the same PDF saved in two folders) take one slot
         scored_candidates.sort(key=lambda x: x["rerank_score"], reverse=True)
+        unique, seen_text = [], set()
+        for sc in scored_candidates:
+            key = " ".join(sc["text"].split())[:300]
+            if key not in seen_text:
+                seen_text.add(key)
+                unique.append(sc)
+        scored_candidates = unique
+
+        # Stage 3: cross-encoder over the top candidates. Its relevance replaces the blurry dense+lexical
+        # blend; course, pinned-document, numbered-reference and recency signals are kept on top.
+        from src.services import reranker
+
+        head = scored_candidates[:30] + [sc for sc in scored_candidates[30:] if sc.get("_must")][:12]
+        tail = [sc for sc in scored_candidates[30:] if not sc.get("_must")]
+        ce = reranker.scores(query, [f"{h['filename']} {h['page']}\n{h['text']}" for h in head])
+        if ce:
+            for h, s in zip(head, ce):
+                h["cross_score"] = round(s, 4)
+                h["rerank_score"] = round(
+                    1.2 * s + 0.2 * h["lexical_score"] + 0.6 * self._name_match(query, h["filename"])
+                    + h["target_bonus"] + h["_recency"], 4)
+            head.sort(key=lambda x: x["rerank_score"], reverse=True)
+            scored_candidates = head + tail
         return scored_candidates[:limit]
 
     def format_grounded_context(self, results: List[Dict[str, Any]]) -> str:

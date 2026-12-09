@@ -116,6 +116,14 @@ Each job has a run-once guard: a slow run never overlaps itself, and a daily job
 
 Retrieved chunks and relevant Slack messages are handed to the model as numbered **SOURCES** and cited inline as `[n]`. The model's own reference list is stripped. Argus then builds the footer **in code**, from the sources the answer actually cites, each with its course, file and page (or a Slack permalink). Uncited retrievals are left out. Drafts that leave Argus (emails, LinkedIn posts) and JSON outputs carry no footer. The mechanism lives in [`src/utils/citations.py`](src/utils/citations.py).
 
+### How course material is found
+
+Nothing in recall is specific to a course or a kind of document. The same steps apply to every course folder that is synced.
+
+- **Which course.** Course names are derived from the folder names: initials (with Roman numerals, so "BA3" finds Business Analytics III), course codes, instructor names and title words, each weighted by how rare it is. A course the request names restricts the search. A tie, or a topic question that names no course, is settled by which course the best-matching passages come from, and then it only nudges the ranking. See [`src/services/course_registry.py`](src/services/course_registry.py).
+- **Candidates.** Dense search over the whole index and within the course, plus files whose names carry a distinctive word or a numbered reference from the question ("Babelton", "lecture 18", "HW02").
+- **Ranking.** A local cross-encoder (`ACADEMIC_RERANKER`, default `Xenova/ms-marco-MiniLM-L-6-v2`) reads each question and passage together and orders the top candidates, with course, file-name and recency signals on top. For date questions the most recent post wins, and each dated source tells the model what "today" and "tomorrow" meant on the day it was posted.
+
 ### Document ingestion
 
 ![Every course document type is extracted, chunked, embedded locally and indexed in Qdrant](docs/diagrams/ingestion.svg)

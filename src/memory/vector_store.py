@@ -162,6 +162,7 @@ class ArgusVectorStore:
         filename: Optional[str] = None,
         course: Optional[str] = None,
         limit: int = 5,
+        course_folders: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Performs semantic cosine similarity search with optional payload domain, user_id, filename, and course filtering."""
         try:
@@ -185,6 +186,9 @@ class ArgusVectorStore:
             filter_must.append({"key": "filename", "match": {"value": filename}})
         if course:
             filter_must.append({"key": "course", "match": {"value": course}})
+        if course_folders:
+            # Exact course identity: the course's top-level folder (see services/course_registry.py)
+            filter_must.append({"key": "course_folder", "match": {"any": list(course_folders)}})
 
         if filter_must:
             search_payload["filter"] = {"must": filter_must}
@@ -201,6 +205,18 @@ class ArgusVectorStore:
                 "payload": point.get("payload", {}),
             })
         return results
+
+    def set_payload(self, doc_ids: List[str], payload: Dict[str, Any]) -> bool:
+        """Merge fields into the payload of existing documents."""
+        if not doc_ids:
+            return True
+        res = self._http_request(
+            "POST",
+            f"/collections/{self.collection_name}/points/payload",
+            {"payload": payload, "points": [self._point_id(d) for d in doc_ids]},
+            timeout=30,
+        )
+        return bool(res and res.get("status") == "ok")
 
     def get_documents(self, doc_ids: List[str]) -> List[Dict[str, Any]]:
         """Payloads of the given documents, in the order given; ids not in the collection are skipped."""
