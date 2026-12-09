@@ -231,6 +231,7 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
             """Uploads any exported files (cheat sheet PDFs, Anki TSV decks) directly into the Slack thread."""
             if not file_paths:
                 return
+            failed, missing_scope = [], False
             for fp in file_paths:
                 try:
                     p = Path(fp)
@@ -242,6 +243,19 @@ def create_slack_app(orchestrator: Optional[ChiefOfStaff] = None):
                     client.files_upload_v2(**kwargs)
                 except Exception as up_err:
                     logger.warning(f"Could not upload export file '{fp}' to Slack: {up_err}")
+                    failed.append(Path(fp).name)
+                    missing_scope = missing_scope or "missing_scope" in str(up_err)
+            if failed:
+                # Say so in the thread: a log line alone leaves the user waiting for a file that never comes
+                why = ("the Slack app doesn't have the `files:write` permission. Add it under OAuth & Permissions "
+                       "at api.slack.com/apps, then reinstall the app." if missing_scope else "Slack refused the upload.")
+                try:
+                    client.chat_postMessage(
+                        channel=channel_id, thread_ts=thread_ts,
+                        text=f"I couldn't attach {', '.join(failed)}: {why} The download links above work in the meantime.",
+                    )
+                except Exception:
+                    pass
 
         def clean_blocks_mentions(blocks: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
             if not blocks:

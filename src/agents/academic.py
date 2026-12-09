@@ -1030,6 +1030,32 @@ Your objectives:
             "blocks": blocks,
         }
 
+    @staticmethod
+    def _solve_summary(target_doc: Optional[str], solution_text: str, links_line: str, has_docx: bool) -> str:
+        """Short thread reply for a solve: what was solved, where the full solution is, and the final answers."""
+        head = f"*Solved:* `{target_doc or 'Assignment'}`\n"
+        head += ("The full worked solution, with the working and sources, is in the Word document.\n" if has_docx
+                 else "The full worked solution, with the working and sources, is in the files below.\n")
+        body = re.split(r"\n\*(?:Sources|Retrieved, not cited in the answer)\*\n", solution_text)[0]
+        m = re.search(r"^\W*(?:#+\s*)?\**\s*Final Answers?\b.*$", body, re.IGNORECASE | re.MULTILINE)
+        answers = body[m.end():] if m else ""
+        answers = re.sub(r"\s*\[\d+\](?:\[\d+\])*", "", answers)  # citations live in the document
+        # Table rows ("1(b) P(r | c) | 0.6736") read better in Slack as bullets than as a padded code table
+        bullets = []
+        for line in answers.splitlines():
+            line = line.strip().strip("|").strip()
+            if not line or line.startswith("```") or re.fullmatch(r"[-+:| ]+", line) \
+                    or re.fullmatch(r"\(?\s*end of \w+\s*\)?\.?", line, re.IGNORECASE):
+                continue
+            cells = [c.strip() for c in line.split("|") if c.strip()]
+            if [c.lower() for c in cells[:2]] in (["part", "final value"], ["question", "answer"], ["part", "answer"]):
+                continue
+            bullets.append(f"• *{cells[0]}*: {' | '.join(cells[1:])}" if len(cells) > 1 else f"• {cells[0]}")
+        text = "\n".join(bullets)
+        if len(text) > 2800:
+            text = text[:2800].rsplit("\n", 1)[0] + "\n• ... (the rest is in the document)"
+        return f"{head}{links_line}" + (f"\n\n*Final answers*\n{text}" if text else "")
+
     def execute_confirmed_assignment_solve(
         self,
         action_payload: Dict[str, Any],
@@ -1114,6 +1140,8 @@ Your objectives:
         )
         solution_text = self.generate_response(prompt, context=ctx)
         solution_text = re.sub(r"\s?\[[^\[\]|\n]{2,60}\|[^\[\]|\n]{2,80}\|[^\[\]\n]{1,40}\](?=\[\d+\])", "", solution_text)
+        solution_text = re.sub(r"^\s*\(?\s*end of (?:document|solution|answers?)\s*\)?\.?\s*$", "", solution_text,
+                               flags=re.IGNORECASE | re.MULTILINE)
 
         export_dir = config.DATA_DIR / "exports"
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -1171,9 +1199,10 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         links.append(f"<{base_url}/{html_path.name}|Printable page>")
         links_line = "*Download:* " + " · ".join(links)
 
+        # The worked solution goes in the document; the thread gets the answers table and the files.
         return {
             "agent": self.name,
-            "text": f"*Assignment Solution Generated* (`{target_doc or 'Assignment'}`)\n{links_line}\n\n{solution_text}",
+            "text": self._solve_summary(target_doc, solution_text, links_line, bool(docx_path)),
             "file_paths": file_paths,
             "trace_id": ctx.get("_last_trace_id"),
         }
