@@ -48,6 +48,28 @@ def model() -> str:
     return os.getenv("OPENAI_MODEL", "").strip() or "gpt-4o-mini"
 
 
+# Tiers, each with its own prices so the spend cap stays accurate:
+#   default - routing, rule checks, JSON parsing: fast and cheap
+#   answer  - the answers people read: a reasoning model at low effort (reads dates and sources correctly)
+#   solve   - full assignment solutions: the same model at medium effort
+_TIERS = {
+    "default": ("OPENAI_MODEL", "gpt-4o-mini", "OPENAI_PRICE_IN_PER_M", 0.15, "OPENAI_PRICE_OUT_PER_M", 0.60,
+                "", ""),
+    "answer": ("OPENAI_ANSWER_MODEL", "gpt-5-mini", "OPENAI_ANSWER_PRICE_IN_PER_M", 0.25, "OPENAI_ANSWER_PRICE_OUT_PER_M", 2.00,
+               "OPENAI_ANSWER_REASONING", "low"),
+    "solve": ("OPENAI_SOLVE_MODEL", "gpt-5-mini", "OPENAI_SOLVE_PRICE_IN_PER_M", 0.25, "OPENAI_SOLVE_PRICE_OUT_PER_M", 2.00,
+              "OPENAI_SOLVE_REASONING", "medium"),
+}
+_REASONING_PREFIXES = ("gpt-5", "o3", "o4")
+
+
+def _tier(name: str):
+    """(model, price in, price out, reasoning effort) for a tier."""
+    m_env, m_def, i_env, i_def, o_env, o_def, r_env, r_def = _TIERS.get(name, _TIERS["default"])
+    effort = (os.getenv(r_env, "").strip() if r_env else "") or r_def or "low"
+    return os.getenv(m_env, "").strip() or m_def, _f(i_env, i_def), _f(o_env, o_def), effort
+
+
 def _key() -> str:
     return os.getenv("OPENAI_API_KEY", "").strip()
 
@@ -103,9 +125,9 @@ def _bench(seconds: float, reason: str) -> None:
     logger.warning(f"OpenAI benched for {int(seconds)}s: {reason}")
 
 
-def _record(usage: Dict[str, Any]) -> float:
-    cost = (usage.get("prompt_tokens", 0) * _f("OPENAI_PRICE_IN_PER_M", 0.15)
-            + usage.get("completion_tokens", 0) * _f("OPENAI_PRICE_OUT_PER_M", 0.60)) / 1_000_000
+def _record(usage: Dict[str, Any], price_in: float, price_out: float) -> float:
+    # completion_tokens includes a reasoning model's hidden reasoning tokens, which are billed.
+    cost = (usage.get("prompt_tokens", 0) * price_in + usage.get("completion_tokens", 0) * price_out) / 1_000_000
     with _lock:
         d = _load_spend()
         day = d.setdefault("days", {}).setdefault(_today(), {"usd": 0.0, "calls": 0})
@@ -116,33 +138,38 @@ def _record(usage: Dict[str, Any]) -> float:
     return cost
 
 
-def _image_part(img) -> Optional[Dict[str, Any]]:
+def _image_part(img, detail: str = "low") -> Optional[Dict[str, Any]]:
     try:
         im = img.copy()
         im.thumbnail((1600, 1600))
         buf = io.BytesIO()
         im.convert("RGB").save(buf, format="JPEG", quality=85)
         b64 = base64.b64encode(buf.getvalue()).decode()
-        return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "low"}}
+        return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": detail}}
     except Exception as e:
         logger.warning(f"Could not attach image for OpenAI: {e}")
         return None
 
 
 def generate(prompt: str, images: Optional[List[Any]] = None, max_tokens: int = 2500,
-             json_mode: bool = False, timeout: int = 60) -> str:
+             json_mode: bool = False, timeout: int = 60, image_detail: str = "low", tier: str = "default") -> str:
     """One chat completion. Raises on any failure (callers then fall back to Gemini)."""
+    use_model, price_in, price_out, effort = _tier(tier)
     if not available():
         raise RuntimeError("OpenAI unavailable (no key, benched, or budget reached)")
     content: Any = prompt
     if images:
-        parts = [{"type": "text", "text": prompt}] + [p for p in (_image_part(i) for i in images) if p]
+        parts = [{"type": "text", "text": prompt}] + [p for p in (_image_part(i, image_detail) for i in images) if p]
         content = parts
     body: Dict[str, Any] = {
-        "model": model(),
+        "model": use_model,
         "messages": [{"role": "user", "content": content}],
         "max_completion_tokens": max_tokens,
     }
+    if use_model.startswith(_REASONING_PREFIXES):
+        body["reasoning_effort"] = effort
+        # Hidden reasoning tokens count against max_completion_tokens; leave room so the answer isn't cut to nothing.
+        body["max_completion_tokens"] = max_tokens + {"minimal": 1000, "low": 4000, "medium": 10000}.get(effort, 16000)
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     req = urllib.request.Request(
@@ -167,9 +194,9 @@ def generate(prompt: str, images: Optional[List[Any]] = None, max_tokens: int = 
     except Exception as e:
         _bench(30, f"{type(e).__name__}")
         raise
-    cost = _record(data.get("usage") or {})
+    cost = _record(data.get("usage") or {}, price_in, price_out)
     text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     if not text.strip():
         raise RuntimeError("OpenAI returned an empty answer")
-    logger.info(f"OpenAI {model()} answered (${cost:.5f})")
+    logger.info(f"OpenAI {use_model} answered (${cost:.5f})")
     return text

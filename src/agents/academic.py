@@ -27,7 +27,7 @@ class AcademicAgent(BaseAgent):
     SYSTEM_PROMPT = """You are the Academic Co-Pilot for an advanced Computer Science, Business, & AI Systems degree at Columbia University, fully grounded in CourseWorks.
 Your objectives:
 1. Ground every answer in the course's exact lecture materials, slides, syllabi, and notation conventions.
-2. Cite the exact course, document name, and slide/page number whenever answering questions (e.g. `[Course | Filename.pdf | Slide X]`).
+2. Cite the numbered SOURCES you are given as [n] after each claim (e.g. [2]); Argus adds the full source list itself.
 3. Structure every explanation cleanly with numbered bold section headers, clear visual spacing, and zero text blobs:
    - Present key standalone equations inside a ```latex ... ``` fenced block so Argus renders a crisp typeset LaTeX formula card.
    - Present short inline formulas inside backticks (`Rate × Quantity`).
@@ -280,7 +280,14 @@ Your objectives:
                         continue
                     exam_candidates.append(fname)
             if exam_candidates:
-                # Prefer FINAL_EXAM markdown or pdf
+                # Announcements first, newest first: a later post ("exam tomorrow", room changes) supersedes an
+                # earlier one, so pinning the oldest "Final exam" post hid the actual date.
+                dated = sorted(
+                    (ec for ec in exam_candidates if re.match(r"announcement_\d{4}-\d{2}-\d{2}_", ec, re.IGNORECASE)),
+                    reverse=True,
+                )
+                if dated:
+                    return dated[0]
                 for ec in exam_candidates:
                     if "final_exam" in ec.lower():
                         return ec
@@ -594,6 +601,22 @@ Your objectives:
             "trace_id": context.get("_last_trace_id"),
         }
 
+    @staticmethod
+    def _dated_preamble(r: Dict[str, Any]) -> str:
+        """For announcements: when it was posted, so 'tomorrow' / 'next week' in it resolve from that day, not today."""
+        m = re.match(r"(?:announcement|discussion)_(\d{4}-\d{2}-\d{2})_", str(r.get("filename") or ""), re.IGNORECASE)
+        if not m:
+            return ""
+        from datetime import datetime
+
+        from datetime import timedelta
+
+        d = datetime.strptime(m.group(1), "%Y-%m-%d")
+        fmt = lambda x: f"{x:%A}, {x:%B} {x.day}, {x.year}"
+        nxt = d + timedelta(days=7 - d.weekday())  # Monday of the following week
+        return (f"[Posted {fmt(d)}. In this post: 'today' = {fmt(d)}; 'tomorrow' = {fmt(d + timedelta(days=1))}; "
+                f"'next week' = the week of {fmt(nxt)}. State the resolved dates, not the post's relative words.]\n")
+
     @classmethod
     def _course_sources(cls, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """One numbered source per course/file/page: several chunks of the same slide are merged,
@@ -606,7 +629,7 @@ Your objectives:
             if d["label"] in merged:
                 merged[d["label"]]["text"] += "\n…\n" + r.get("text", "")
             else:
-                merged[d["label"]] = {**d, "text": r.get("text", ""), "kind": "course"}
+                merged[d["label"]] = {**d, "text": cls._dated_preamble(r) + r.get("text", ""), "kind": "course"}
         return list(merged.values())
 
     def _ground(self, context: Dict[str, Any], results: List[Dict[str, Any]]) -> str:
@@ -920,21 +943,148 @@ Your objectives:
             "trace_id": (context or {}).get("_last_trace_id"),
         }
 
+    _ORDINAL_NUMS = {"first": "1", "1st": "1", "second": "2", "2nd": "2", "third": "3", "3rd": "3", "fourth": "4",
+                     "4th": "4", "fifth": "5", "5th": "5", "sixth": "6", "6th": "6", "seventh": "7", "7th": "7"}
+    _HW_NUM_RE = re.compile(
+        r"\b(?:assignment|homework|problem\s*set|hw|pset)\s*#?\s*(\d{1,2})\b|\b(?:p|hw|ps|a)(\d{1,2})\b"
+    )
+    _HW_ORD_RE = re.compile(
+        r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th)\s+(?:\w+\s+)?(?:assignment|homework|hw|problem\s*set)\b"
+    )
+    _PATH_STOP = {"assignment", "homework", "solve", "solution", "solutions", "give", "file", "with", "that", "this",
+                  "folder", "inside", "called", "check", "please", "questions", "question", "argus", "course", "from"}
+
+    def _course_folders(self, target_course: Optional[str]) -> List[str]:
+        """Top-level course folders (as in the ingest state) that best match a course name."""
+        files = getattr(self.ingestor, "_state", {}).get("files", {})
+        folders = sorted({k.split("/", 1)[0] for k in files if "/" in k})
+        norm = lambda s: " ".join(str(s or "").split()).lower()
+        exact = [f for f in folders if norm(self.ingestor.clean_course_name(f)) == norm(target_course)]
+        if exact:
+            return exact
+        tokens = [t for t in re.findall(r"[a-z0-9]{4,}", (target_course or "").lower())
+                  if t not in {"fall", "2026", "fa2026", "emba", "course", "coursework"}]
+        if not tokens:
+            return []
+        scored = [(sum(t in f.lower() for t in tokens), f) for f in folders]
+        top = max((s for s, _ in scored), default=0)
+        return [f for s, f in scored if s == top and s > 0]
+
+    def _find_assignment_file(self, user_prompt: str, context: Optional[Dict[str, Any]],
+                              target_course: Optional[str]) -> Optional[str]:
+        """Ingest-state key (course-relative path) of the assignment the user means, or None.
+
+        The number is matched against folder AND file names, in the forms courses actually use
+        (p3, hw3, Assignment_3, Homework 3), so "conceptual assignment 3" finds conceptual/P3/p3.pdf.
+        Words in the request ("conceptual", "coding") pick between sibling series; problem files
+        beat solutions, recitations and exams.
+        """
+        thread = ""
+        if context:
+            thread = f"{context.get('thread_context') or ''}\n{context.get('thread_history') or ''}"
+        user_lines = [l for l in thread.split("\n") if l.strip().startswith("User:")]
+        texts = [user_prompt.lower()] + [l.lower() for l in reversed(user_lines)]
+
+        num = None
+        for t in texts:
+            m = self._HW_NUM_RE.search(t)
+            if m:
+                num = m.group(1) or m.group(2)
+                break
+            om = self._HW_ORD_RE.search(t)
+            if om:
+                num = self._ORDINAL_NUMS[om.group(1)]
+                break
+        folders = self._course_folders(target_course)
+        if not num or not folders:
+            return None
+
+        words = set(re.findall(r"[a-z]{4,}", " ".join(texts))) - self._PATH_STOP
+        num_tok = re.compile(rf"^(?:assignment|homework|hw|pset|ps|p|a|c)0?{num}$")
+        best, best_score = None, 0.0
+        for rel, meta in getattr(self.ingestor, "_state", {}).get("files", {}).items():
+            parts = rel.split("/")
+            if parts[0] not in folders or len(parts) < 2 or not meta.get("doc_ids"):
+                continue
+            inner = "/".join(parts[1:]).lower()
+            toks = [x for x in re.split(r"[^a-z0-9]+", inner) if x]
+            hit = any(num_tok.match(x) for x in toks) or any(
+                a in {"assignment", "homework", "hw", "pset"} and b in {num, "0" + num} for a, b in zip(toks, toks[1:])
+            )
+            if not hit:
+                continue
+            score = 3.0 + sum(1 for w in words if w in toks)
+            if re.search(r"solution|answer|_sol\b|\bkey\b|graded|submission", inner):
+                score -= 2.5
+            if re.search(r"recitation|exam|lecture|announcement", inner):
+                score -= 2.0
+            if inner.endswith(".pdf"):
+                score += 0.3
+            if score > best_score:
+                best, best_score = rel, score
+        return best
+
+    def _render_pdf_pages(self, rel: str, max_pages: int = 8) -> List[str]:
+        """PNG renders of a course PDF's pages (cached under data/exports/.pages), for the model to see diagrams."""
+        if not rel.lower().endswith(".pdf"):
+            return []
+        src = Path(self.ingestor.docs_dir) / rel
+        try:
+            import pypdfium2 as pdfium
+        except ImportError:
+            logger.info("pypdfium2 not installed; solving from extracted text only")
+            return []
+        out_dir = config.DATA_DIR / "exports" / ".pages"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r"[^a-zA-Z0-9]+", "_", rel)[-80:]
+        paths: List[str] = []
+        try:
+            pdf = pdfium.PdfDocument(str(src))
+            for i in range(min(len(pdf), max_pages)):
+                png = out_dir / f"{stem}_p{i + 1}.png"
+                if not png.exists() or png.stat().st_mtime < src.stat().st_mtime:
+                    pdf[i].render(scale=1.6).to_pil().save(png)
+                paths.append(str(png))
+            pdf.close()
+        except Exception as e:
+            logger.warning(f"Could not render pages of {rel}: {e}")
+        return paths
+
+    def _load_course_file(self, rel: str) -> List[Dict[str, Any]]:
+        """Every indexed chunk of one course file, in document order, shaped like search results."""
+        meta = getattr(self.ingestor, "_state", {}).get("files", {}).get(rel) or {}
+        payloads = self.vector_store.get_documents(meta.get("doc_ids") or [])  # doc_ids are in document order
+        return [
+            {
+                "course": p.get("course", ""),
+                "filename": p.get("filename", Path(rel).name),
+                "file_path": p.get("file_path", ""),
+                "page": p.get("page", ""),
+                "text": p.get("text", ""),
+                "citation": f"{p.get('filename', '')} | {p.get('page', '')}",
+            }
+            for p in payloads
+        ]
+
     def propose_assignment_solve(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Presents an explicit Slack confirmation button gate before solving an assignment and generating documents."""
         from src.gateway.ui_cards import SlackCardBuilder
         from src.services.pending_actions import pending_actions
 
         target_course = self._resolve_target_course(user_prompt, context) or "Coursework"
-        target_doc = self._resolve_target_document(user_prompt, context, target_course=target_course)
-
         self.report_status(context, f"Locating assignment in {target_course[:22]}...")
-        results = self.ingestor.search_academic(
-            f"{target_course} {target_doc or user_prompt}",
-            limit=5,
-            target_filename=target_doc,
-            target_course=target_course if target_course != "Coursework" else None,
-        )
+        target_path = self._find_assignment_file(user_prompt, context, target_course)
+        if target_path:
+            target_doc = Path(target_path).name
+            results = self._load_course_file(target_path)[:3]
+        else:
+            target_doc = self._resolve_target_document(user_prompt, context, target_course=target_course)
+            results = self.ingestor.search_academic(
+                f"{target_course} {target_doc or user_prompt}",
+                limit=5,
+                target_filename=target_doc,
+                target_course=target_course if target_course != "Coursework" else None,
+            )
         if not target_doc and results:
             target_doc = results[0].get("filename", "Assignment")
             target_course = results[0].get("course", target_course)
@@ -952,6 +1102,7 @@ Your objectives:
                 "user_prompt": user_prompt,
                 "target_course": target_course,
                 "target_doc": target_doc or "",
+                "target_path": target_path or "",
                 "channel_id": (context or {}).get("channel_id", ""),
                 "thread_ts": (context or {}).get("thread_ts", ""),
             },
@@ -959,15 +1110,15 @@ Your objectives:
         blocks = SlackCardBuilder.build_assignment_solve_approval_card(
             action_key=act_key,
             course_name=target_course,
-            assignment_name=target_doc or user_prompt[:60],
+            assignment_name=(target_path.split("/", 1)[-1] if target_path else target_doc) or user_prompt[:60],
             summary_preview=preview_txt,
         )
         return {
             "agent": self.name,
             "status": "pending_approval",
             "text": (
-                f"🛡️ *Assignment Solution Gate* — *{target_doc or user_prompt}* ({target_course})\n\n"
-                f"Click *Solve & Generate Document* below to produce the full worked PDF & Markdown solution documents."
+                f"*Assignment Solution Gate* — *{(target_path.split('/', 1)[-1] if target_path else target_doc) or user_prompt}* ({target_course})\n\n"
+                f"Click *Solve & Generate Document* below to produce the worked solution as a Word document and PDF."
             ),
             "blocks": blocks,
         }
@@ -984,15 +1135,27 @@ Your objectives:
         user_prompt = action_payload.get("user_prompt", "Solve assignment")
         target_course = action_payload.get("target_course") or None
         target_doc = action_payload.get("target_doc") or None
+        target_path = action_payload.get("target_path") or None
 
         self.report_status(context, f"Reading {(target_doc or 'assignment')[:26]}...")
-        assign_chunks = self.ingestor.search_academic(
-            f"{target_course or ''} {target_doc or ''} {user_prompt}",
-            limit=10,
-            candidate_pool=30,
-            target_filename=target_doc,
-            target_course=target_course if target_course and target_course != "Coursework" else None,
-        )
+        assign_chunks = self._load_course_file(target_path) if target_path else []
+        if assign_chunks:
+            # Whole assignment, in order, capped near 40k characters.
+            kept, total = [], 0
+            for ch in assign_chunks:
+                total += len(ch.get("text", ""))
+                if total > 40000:
+                    break
+                kept.append(ch)
+            assign_chunks = kept
+        else:
+            assign_chunks = self.ingestor.search_academic(
+                f"{target_course or ''} {target_doc or ''} {user_prompt}",
+                limit=10,
+                candidate_pool=30,
+                target_filename=target_doc,
+                target_course=target_course if target_course and target_course != "Coursework" else None,
+            )
         # Also pull supporting lecture/handout context from the same course
         support_chunks = self.ingestor.search_academic(
             f"{target_course or ''} {user_prompt} concepts formulas method",
@@ -1009,9 +1172,19 @@ Your objectives:
 
         self.report_status(context, "Solving assignment & building PDF/MD...")
         ctx = dict(context or {})
-        grounded_context = self._ground(ctx, merged[:14])
+        merged = merged[: max(14, len(assign_chunks) + 4)]
+        grounded_context = self._ground(ctx, merged)
         ctx["_custom_gen_status_sent"] = True
-        ctx["_grounded_results"] = merged[:14]
+        ctx["_grounded_results"] = merged
+        ctx["_max_tokens"] = 24000  # reasoning tokens count against this
+        ctx["_timeout"] = 300
+        ctx["_openai_tier"] = "solve"
+        page_images = self._render_pdf_pages(target_path) if target_path else []
+        if page_images:
+            # Diagrams (Bayes nets, trees, plots) are drawings the text extraction can't see.
+            ctx["image_paths"] = page_images
+            ctx["_max_images"] = len(page_images)
+            ctx["_image_detail"] = "high"
 
         prompt = (
             f"The student has explicitly confirmed they want a complete worked solution document.\n"
@@ -1019,13 +1192,21 @@ Your objectives:
             f"Target Assignment: {target_doc or user_prompt}\n"
             f"Original Request: {user_prompt}\n\n"
             f"Work from {grounded_context}.\n\n"
-            f"Produce a thorough, submission-grade worked solution document:\n"
+            + (f"The full text of the assignment ({target_doc}) is in the first sources, and images of its pages are attached "
+               f"(read network structures, tables and numbers from them). Answer every question in it, in order.\n\n"
+               if target_path and assign_chunks else "")
+            + f"Produce a thorough, submission-grade worked solution document:\n"
             f"1. Break down EVERY question/part clearly (e.g., *Question 1*, *Question 2*, etc.).\n"
             f"2. Show full step-by-step derivations, formulas, quantitative calculations, and Markdown comparison tables where applicable.\n"
-            f"3. Cite the source number [n] for every method or assumption used.\n"
-            f"4. End with a crisp *Executive Summary / Final Answers* table.\n"
+            f"3. Carry every calculation through to a final number (or a definite yes/no with the reason). Never leave a "
+            f"placeholder, 'compute similarly', or '[calculation]'; if a value truly cannot be read from the sources, say which value is missing.\n"
+            f"4. Write the conditional bar as ∣ (P(r ∣ c)), never the | character, so tables stay intact.\n"
+            f"5. Check conditional-independence answers against d-separation rules (conditioning on a common effect makes its causes dependent).\n"
+            f"6. Cite the source number [n] for the question text and every method used.\n"
+            f"7. End with a *Final Answers* table with one row per question part and its final value. Nothing after it: no offers or follow-up suggestions.\n"
         )
         solution_text = self.generate_response(prompt, context=ctx)
+        solution_text = re.sub(r"\s?\[[^\[\]|\n]{2,60}\|[^\[\]|\n]{2,80}\|[^\[\]\n]{1,40}\](?=\[\d+\])", "", solution_text)
 
         export_dir = config.DATA_DIR / "exports"
         export_dir.mkdir(parents=True, exist_ok=True)
@@ -1057,18 +1238,35 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
 </body></html>"""
         html_path.write_text(html_doc, encoding="utf-8")
 
-        file_paths = [str(rendered_pdf)] if rendered_pdf else []
-        file_paths.append(str(md_path))
-        web_url = f"http://localhost:8000/exports/{html_path.name}"
-        pdf_url = f"http://localhost:8000/exports/{pdf_path.name}" if rendered_pdf else ""
+        docx_path = export_dir / f"solution_{safe_slug}_{ts_slug}.docx"
+        try:
+            from src.utils.docx_export import write_docx
 
-        links_line = f"📄 *Download / View Solution:* <{web_url}|Open Printable HTML>"
-        if pdf_url:
-            links_line += f" · <{pdf_url}|Download PDF>"
+            write_docx(
+                docx_path,
+                f"Worked Solution: {target_doc or 'Assignment'}",
+                re.sub(r"\n+\*(Sources|Retrieved, not cited in the answer)\*\n", "\n\n## \\1\n", solution_text),
+                subtitle=f"{target_course or 'Coursework'} · Generated by Argus {datetime.now():%b %d, %Y}",
+            )
+        except Exception as e:
+            logger.warning(f"Word export failed for {docx_path.name}: {e}")
+            docx_path = None
+
+        file_paths = [str(docx_path)] if docx_path else []
+        if rendered_pdf:
+            file_paths.append(str(rendered_pdf))
+        base_url = "http://localhost:8000/exports"
+        links = []
+        if docx_path:
+            links.append(f"<{base_url}/{docx_path.name}|Word document>")
+        if rendered_pdf:
+            links.append(f"<{base_url}/{pdf_path.name}|PDF>")
+        links.append(f"<{base_url}/{html_path.name}|Printable page>")
+        links_line = "*Download:* " + " · ".join(links)
 
         return {
             "agent": self.name,
-            "text": f"✅ *Assignment Solution Generated* (`{target_doc or 'Assignment'}`)\n{links_line}\n\n{solution_text}",
+            "text": f"*Assignment Solution Generated* (`{target_doc or 'Assignment'}`)\n{links_line}\n\n{solution_text}",
             "file_paths": file_paths,
             "trace_id": ctx.get("_last_trace_id"),
         }
@@ -1425,7 +1623,7 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
    - When: User wants a 3-minute pre-class prep brief or cold-call talking points for an upcoming class session.
    - Args: {"course_hint": "course name if mentioned else ''"}
 9. list_indexed_materials
-   - When: User asks what course files, slides, lectures, or materials Argus has indexed in Qdrant.
+   - When: User asks for an overview of which course files, slides, lectures, or materials Argus has indexed. NOT when the user is telling you where a specific file is (that continues the earlier request).
    - Args: {}
 10. sync_announcements
    - When: User explicitly asks to sync/index CourseWorks announcements.
@@ -1549,6 +1747,7 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
                 "- If the user asks about a SPECIFIC course's exam, assignment, syllabus, presentation, announcement details, or concept, ALWAYS pick `answer_coursework_question` and populate `course_hint` with the EXACT course name from the list above.\n"
                 "- Only pick `view_deadlines` when asking for a global deadline overview across courses.\n"
                 "- If the user asks to solve an assignment/homework/case, ALWAYS pick `propose_assignment_solve`.\n"
+                "- If the thread is about solving an assignment and the new message says where it is (a folder, file name or number, e.g. 'it's in conceptual > P3'), pick `propose_assignment_solve` again.\n"
                 "- If the user asks to create/generate a mock quiz, practice exam, or quiz for specific lectures/questions, pick `generate_mock_quiz_html`."
             ),
         )
@@ -1607,40 +1806,18 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         return self.answer_coursework_question(user_prompt, context=context)
 
     def _list_indexed_materials(self, user_prompt: str) -> Dict[str, Any]:
-        """Lists actual indexed files per course from Qdrant, grouped by parent course."""
-        # Run multiple broad searches to discover all indexed content
-        search_queries = [
-            "lecture slides course materials syllabus",
-            "homework assignment coding problem set",
-            "reading materials papers textbook",
-            "recitation review session solutions",
-            "quiz exam midterm final",
-        ]
-        
-        all_files: Dict[str, Dict[str, set]] = {}  # parent_course -> {subfolder -> {filenames}}
-        
-        for q in search_queries:
-            results = self.vector_store.search(q, domain="academic", limit=30)
-            for r in results:
-                p = r.get("payload", r.get("metadata", {}))
-                fpath = p.get("file_path", "")
-                fname = p.get("filename", p.get("source_file", "?"))
-                course_folder = p.get("course", "?")
-                
-                # Extract the parent course name from the file path
-                # e.g., /documents/columbia/fall 2026/argus/COMSW4701_.../lectures/file.pdf
-                parent_course = "Unknown"
-                if "/argus/" in fpath:
-                    parts = fpath.split("/argus/")[1].split("/")
-                    if len(parts) >= 1:
-                        parent_course = parts[0].replace("_", " ")
-                
-                if parent_course not in all_files:
-                    all_files[parent_course] = {}
-                if course_folder not in all_files[parent_course]:
-                    all_files[parent_course][course_folder] = set()
-                all_files[parent_course][course_folder].add(fname)
-        
+        """Lists every indexed file per course (from the ingest state), grouped by course and subfolder."""
+        all_files: Dict[str, Dict[str, set]] = {}  # course folder -> {subfolder -> {filenames}}
+        for rel, meta in getattr(self.ingestor, "_state", {}).get("files", {}).items():
+            if not meta.get("doc_ids"):
+                continue
+            parts = rel.split("/")
+            if len(parts) < 2:
+                continue
+            course = parts[0].replace("_", " ")
+            sub = parts[1] if len(parts) > 2 else "(top level)"
+            all_files.setdefault(course, {}).setdefault(sub, set()).add(parts[-1])
+
         # Filter to the course the user is asking about using keyword overlap
         p_lower = user_prompt.lower()
         # Extract meaningful words from the query (skip common stop words)

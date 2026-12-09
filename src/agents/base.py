@@ -150,7 +150,7 @@ class BaseAgent(ABC):
         if context and "image_paths" in context:
             try:
                 from PIL import Image
-                for path in context["image_paths"][:2]:
+                for path in context["image_paths"][: int(context.get("_max_images") or 2)]:
                     try:
                         img = Image.open(path)
                         img.load()  # verify it's readable
@@ -168,10 +168,17 @@ class BaseAgent(ABC):
             from src.services.observability import telemetry as _tel
             t_oa = time.time()
             try:
-                oa_text = openai_client.generate(full_prompt, images=images)
+                oa_text = openai_client.generate(
+                    full_prompt,
+                    images=images,
+                    max_tokens=int((context or {}).get("_max_tokens") or 2500),
+                    image_detail=str((context or {}).get("_image_detail") or "low"),
+                    timeout=int((context or {}).get("_timeout") or 60),
+                    tier=str((context or {}).get("_openai_tier") or "answer"),
+                )
                 tid = _tel.record_generation(
                     agent=self.name,
-                    model=f"openai:{openai_client.model()}",
+                    model=f"openai:{openai_client._tier(str((context or {}).get('_openai_tier') or 'answer'))[0]}",
                     latency_ms=(time.time() - t_oa) * 1000.0,
                     prompt_preview=user_prompt,
                     response_preview=oa_text,

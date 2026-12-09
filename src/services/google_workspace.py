@@ -683,6 +683,16 @@ class GoogleWorkspaceClient:
                 deduped.append(ev)
         return deduped
 
+    @staticmethod
+    def _other_attendees(item: Dict[str, Any]) -> List[str]:
+        """People on the invite other than the user (rooms and resources excluded)."""
+        people = []
+        for a in item.get("attendees") or []:
+            if a.get("self") or a.get("resource") or str(a.get("email", "")).endswith("resource.calendar.google.com"):
+                continue
+            people.append(a.get("displayName") or a.get("email") or "")
+        return [p for p in people if p]
+
     def get_calendar_events_for_date(self, target_date: Any = None, days: int = 1) -> List[Dict[str, Any]]:
         """Retrieves deduplicated calendar events across all of the user's calendars (Personal, Argus,
         Classes, Partiful, Luma, Cohort, and secondary Academic account if connected) in local timezone."""
@@ -740,6 +750,8 @@ class GoogleWorkspaceClient:
                             "description": item.get("description", ""),
                             "meet_link": item.get("hangoutLink", ""),
                             "organizer": item.get("organizer", {}).get("displayName") or item.get("organizer", {}).get("email", ""),
+                            "attendees": self._other_attendees(item),
+                            "recurring": bool(item.get("recurringEventId") or item.get("recurrence")),
                         })
 
             # Also merge secondary Academic/LionMail calendar if authenticated
@@ -763,6 +775,8 @@ class GoogleWorkspaceClient:
                             "description": item.get("description", ""),
                             "meet_link": item.get("hangoutLink", ""),
                             "organizer": item.get("organizer", {}).get("displayName") or item.get("organizer", {}).get("email", ""),
+                            "attendees": self._other_attendees(item),
+                            "recurring": bool(item.get("recurringEventId") or item.get("recurrence")),
                         })
 
             if events:

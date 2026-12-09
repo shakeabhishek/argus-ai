@@ -74,6 +74,12 @@ class SlackFormatter:
     def _clean_inline_latex(cls, expr: str) -> str:
         """Converts an inline LaTeX math expression into readable Unicode math inside inline code."""
         s = expr.strip()
+        # Sizing and spacing commands first (else "\\le" would eat the start of "\\left")
+        s = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg)(?![a-zA-Z])", "", s)
+        s = re.sub(r"\\(?:;|,|!|:|quad|qquad)", " ", s)
+        s = re.sub(r"\\(?:mid|vert)(?![a-zA-Z])", "∣", s)
+        s = re.sub(r"\\(?:neg|lnot)(?![a-zA-Z])", "¬", s)
+        s = re.sub(r"\\perp(?![a-zA-Z])", "⊥", s)
         # Handle \text{...} or \mathrm{...}
         s = re.sub(r"\\(?:text|mathrm|mathbf|mathit)\{([^{}]*)\}", r"\1", s)
         # Handle simple \frac{A}{B} -> (A) / (B)

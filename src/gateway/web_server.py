@@ -1421,6 +1421,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     "text/html; charset=utf-8" if ext == ".html"
                     else "application/pdf" if ext == ".pdf"
                     else "text/markdown; charset=utf-8" if ext == ".md"
+                    else "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if ext == ".docx"
                     else "text/tab-separated-values; charset=utf-8" if ext == ".tsv"
                     else "application/octet-stream"
                 )

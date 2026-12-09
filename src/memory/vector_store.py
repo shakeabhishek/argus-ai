@@ -202,6 +202,20 @@ class ArgusVectorStore:
             })
         return results
 
+    def get_documents(self, doc_ids: List[str]) -> List[Dict[str, Any]]:
+        """Payloads of the given documents, in the order given; ids not in the collection are skipped."""
+        if not doc_ids:
+            return []
+        ids = [self._point_id(d) for d in doc_ids]
+        res = self._http_request(
+            "POST",
+            f"/collections/{self.collection_name}/points",
+            {"ids": ids, "with_payload": True, "with_vector": False},
+            timeout=20,
+        )
+        by_id = {p.get("id"): (p.get("payload") or {}) for p in ((res or {}).get("result") or [])}
+        return [by_id[i] for i in ids if i in by_id]
+
     def count(self, domain: Optional[str] = None) -> Optional[int]:
         """Exact number of points (optionally for one domain); None if Qdrant is unreachable."""
         body: Dict[str, Any] = {"exact": True}

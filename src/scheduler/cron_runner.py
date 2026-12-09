@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -751,6 +752,21 @@ class SwarmScheduler:
         except Exception as e:
             logger.warning(f"Pre-class prep check failed: {e}")
 
+    _MEETING_WORDS = re.compile(
+        r"\b(interview|coffee|chat|call|meeting|meet|1:1|1-1|one[- ]on[- ]one|sync|catch[- ]?up|intro|networking|with)\b",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _is_dossier_worthy(cls, ev: Dict[str, Any], title: str) -> bool:
+        """A dossier is about the people you're meeting. Classes (course-coded titles like
+        "MRKT8609B · Section 002"), Argus's own "[Course] Due/Quiz" entries, errands and parties are not."""
+        if re.search(r"\b[A-Z]{4}\s?[A-Z]?\d{4}[A-Z]?\b|\bsection\s+\d{3}\b", title, re.IGNORECASE):
+            return False
+        if re.match(r"^\W*\[[^\]]+\]", title):
+            return False
+        return bool(ev.get("attendees")) or bool(cls._MEETING_WORDS.search(title))
+
     def trigger_meeting_dossier_check(self):
         """Checks Google Calendar for non-class meetings starting in 15–45 mins and posts a lean prep dossier."""
         try:
@@ -762,6 +778,8 @@ class SwarmScheduler:
                 title = ev.get("title") or ev.get("summary") or ""
                 t_low = title.lower()
                 if is_office_hours(title) or any(skip in t_low for skip in ["due:", "reading:", "quiz:", "deep work:", "lecture", "session "]):
+                    continue
+                if not self._is_dossier_worthy(ev, title):
                     continue
                 st_raw = ev.get("start") or ""
                 try:

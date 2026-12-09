@@ -29,3 +29,4 @@ xlrd>=2.0.1
 striprtf>=0.0.26
 pytesseract>=0.3.10
 pillow-heif>=0.18.0
+pypdfium2>=4.30

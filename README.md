@@ -148,7 +148,12 @@ Every button claims its action atomically before acting ([`src/services/pending_
 
 ![OpenAI first under a spending cap, then Gemini, then three Gemini fallbacks raced in parallel](docs/diagrams/failover.svg)
 
-- **OpenAI first.** With `OPENAI_API_KEY` set, every answer, tool-planning step and rule check goes to a small model (`gpt-4o-mini` by default) under a hard cap. Spend is priced from the API's own token counts and kept in `data/openai_spend.json`: $0.30 a day and $9 in total by default.
+- **OpenAI first.** With `OPENAI_API_KEY` set, all calls go to OpenAI under a hard cap, split by job:
+  - answers people read: `gpt-5-mini` at low reasoning effort (about $0.002 each)
+  - full assignment solutions: `gpt-5-mini` at medium effort, with the assignment's pages attached as images (about $0.04 each)
+  - tool planning, rule checks and JSON parsing: `gpt-4o-mini`
+
+  Spend is priced per model from the API's own token counts and kept in `data/openai_spend.json`: $0.30 a day and $9 in total by default.
 - **Gemini on any OpenAI problem.** An error, a 429 or a reached budget hands the call to `gemini-3.8-flash`. If that fails, three Gemini fallbacks race with the same prompt and images.
 - **Benching.** A provider that says *"retry in 3h36m"* (or sends `Retry-After`) is benched for exactly that long, capped at 6 h. A rejected OpenAI key or exhausted credit benches OpenAI for 6 h, so a dead key costs one fast failure instead of one per message.
 - **Total outage.** If every model fails, Argus says it couldn't answer and why, and notes when the OpenAI budget was the reason. Course questions still get the raw retrieved excerpts. It never returns a canned answer.
