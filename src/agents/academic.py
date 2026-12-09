@@ -1330,39 +1330,107 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
 
     TOOLS_CATALOG = """
 1. answer_coursework_question
-   - When: User asks a conceptual, lecture, slide, syllabus, rubric, exam date/format, specific course assignment/deadline question, or uploaded an image/file to analyze. ALWAYS prefer this if the user mentions a specific course or document!
+   - When: User asks a conceptual, lecture, slide, syllabus, rubric, exam date/format, specific announcement content question (e.g. "what did the professor announce about the exam?"), specific course assignment/deadline question, or uploaded an image/file to analyze. ALWAYS prefer this if the user asks a specific question about a course, exam, or announcement details!
    - Args: {"course_hint": "course name if mentioned else ''", "doc_hint": "document/lecture/assignment name if mentioned else ''"}
 2. view_deadlines
    - When: User wants a global overview of upcoming CourseWorks deadlines/assignments across ALL courses (no specific course question).
    - Args: {"timeframe": "today | tomorrow | this_week | all"}
-3. generate_mock_quiz_html
+3. view_announcements
+   - When: User wants to browse or list recent CourseWorks announcements (across all courses or filtered to a specific course).
+   - Args: {"course_hint": "course name if specified else ''", "days_back": 14}
+4. generate_mock_quiz_html
    - When: User wants an interactive mock quiz / mock exam / practice test (especially specifying lecture ranges, number of questions, or HTML/solutions).
    - Args: {}
-4. generate_practice_quiz
+5. generate_practice_quiz
    - When: User specifically wants Anki flashcards or conversational Socratic practice questions.
    - Args: {}
-5. generate_exam_cheat_sheet
+6. generate_exam_cheat_sheet
    - When: User wants an exam cheat sheet, formula sheet, cram sheet, or downloadable PDF study guide.
    - Args: {}
-6. propose_assignment_solve
+7. propose_assignment_solve
    - When: User asks Argus to solve, complete, or write worked solutions for an assignment/homework/case study (ALWAYS opens a confirmation button gate first — never auto-solves).
    - Args: {}
-7. generate_pre_class_brief
+8. generate_pre_class_brief
    - When: User wants a 3-minute pre-class prep brief or cold-call talking points for an upcoming class session.
    - Args: {"course_hint": "course name if mentioned else ''"}
-8. list_indexed_materials
+9. list_indexed_materials
    - When: User asks what course files, slides, lectures, or materials Argus has indexed in Qdrant.
    - Args: {}
-9. sync_courseworks
-   - When: User explicitly asks to sync/crawl/download fresh materials from Columbia CourseWorks.
+10. sync_announcements
+   - When: User explicitly asks to sync/index CourseWorks announcements.
    - Args: {}
-10. sync_gradescope_ed
+11. sync_courseworks
+   - When: User explicitly asks to sync/crawl/download all fresh materials (files, syllabi, assignments, announcements) from Columbia CourseWorks.
+   - Args: {}
+12. sync_gradescope_ed
    - When: User explicitly asks to sync/scrape Gradescope or Ed Discussion.
    - Args: {"target": "gradescope | ed | both"}
-11. sync_calendar_deadlines
+13. sync_calendar_deadlines
    - When: User asks to push/sync CourseWorks deadlines onto Google Calendar.
    - Args: {}
 """
+
+    def sync_courseworks_announcements(self, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Syncs all CourseWorks announcements incrementally and indexes new/updated ones into Qdrant."""
+        from src.gateway.slack_logger import slack_log_router
+        self.report_status(context, "Syncing CourseWorks announcements...")
+        ann_res = self.courseworks.sync_announcements_only()
+        self.report_status(context, "Indexing announcements into Qdrant...")
+        ingest_res = self.ingestor.scan_and_ingest()
+
+        total_anns = ann_res.get("announcements_synced", 0)
+        new_anns = ann_res.get("new_or_updated", 0)
+        new_chunks = ingest_res.get("new_chunks_indexed", 0)
+        courses_cnt = ann_res.get("courses_count", 0)
+
+        slack_log_router.post_log(
+            category="CourseWorks Announcements Sync",
+            summary=f"Synced {total_anns} announcements ({new_anns} new/updated) and indexed {new_chunks} new chunks into Qdrant",
+            level="success" if new_chunks > 0 else "info",
+            metrics={"courses": courses_cnt, "announcements": total_anns, "new_chunks": new_chunks},
+        )
+        return {
+            "agent": self.name,
+            "status": "success",
+            "text": (
+                f"**CourseWorks Announcements Synced & Indexed**\n"
+                f"• **Courses scanned:** {courses_cnt}\n"
+                f"• **Total announcements synced:** {total_anns} (`{new_anns}` new/updated)\n"
+                f"• **New Qdrant chunks indexed:** `{new_chunks}`"
+            ),
+            "sync_data": ann_res,
+            "ingest_data": ingest_res,
+        }
+
+    def view_recent_announcements(
+        self,
+        course_hint: str = "",
+        days_back: int = 14,
+        context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Fetches recent CourseWorks announcements and renders them in a minimalist native Slack table."""
+        from src.gateway.ui_cards import SlackCardBuilder
+        self.report_status(context, "Fetching CourseWorks announcements...")
+        anns = self.courseworks.get_announcements(days_back=days_back)
+        title = f"Announcements — Last {days_back} Days"
+        if course_hint:
+            hint_low = course_hint.lower()
+            filtered = [a for a in anns if hint_low in (a.get("course") or "").lower() or hint_low in SlackCardBuilder.shorten_course_name(a.get("course", "")).lower()]
+            if not filtered:
+                # Broaden search without days_back limit for specific course
+                all_anns = self.courseworks.get_announcements(days_back=None)
+                filtered = [a for a in all_anns if hint_low in (a.get("course") or "").lower() or hint_low in SlackCardBuilder.shorten_course_name(a.get("course", "")).lower()]
+            anns = filtered
+            title = f"Announcements — {course_hint}"
+
+        payload = SlackCardBuilder.build_announcements_payload(anns, title=title)
+        return {
+            "agent": self.name,
+            "text": payload["text"],
+            "blocks": payload.get("blocks"),
+            "attachments": payload.get("attachments"),
+            "announcements": anns,
+        }
 
     def _build_deadlines_widget_response(self, timeframe: str = "all", context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         from src.gateway.ui_cards import SlackCardBuilder
@@ -1417,6 +1485,14 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
                 return self.answer_coursework_question(user_prompt, context=context)
             if tool == "view_deadlines":
                 return self._build_deadlines_widget_response(timeframe=args.get("timeframe", "all"), context=context)
+            if tool == "view_announcements":
+                return self.view_recent_announcements(
+                    course_hint=args.get("course_hint", ""),
+                    days_back=int(args.get("days_back") or 14),
+                    context=context,
+                )
+            if tool == "sync_announcements":
+                return self.sync_courseworks_announcements(context=context)
             if tool == "generate_mock_quiz_html":
                 return self.generate_mock_quiz_html(user_prompt, context=context)
             if tool == "generate_practice_quiz":

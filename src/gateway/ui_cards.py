@@ -1425,6 +1425,65 @@ class SlackCardBuilder:
     # ------------------------------------------------------------------
 
     @classmethod
+    def build_announcements_payload(
+        cls,
+        announcements: List[Dict[str, Any]],
+        title: str = "CourseWorks Announcements",
+    ) -> Dict[str, Any]:
+        """Builds a minimalist native Slack table widget for recent CourseWorks announcements."""
+        courses_seen = {cls.shorten_course_name(a.get("course", "")) for a in announcements}
+        top_blocks: List[Dict[str, Any]] = [
+            {"type": "header", "text": {"type": "plain_text", "text": title, "emoji": False}},
+            cls.build_kpi_layout(
+                title,
+                [
+                    ("Announcements", str(len(announcements))),
+                    ("Courses", str(len(courses_seen))),
+                ],
+            ),
+        ]
+
+        if not announcements:
+            return {
+                "text": f"{title} (0)",
+                "blocks": top_blocks,
+                "attachments": [
+                    cls.accent_card(
+                        cls.COLOR_MUTED,
+                        [{"type": "section", "text": {"type": "mrkdwn", "text": "No recent announcements found in this window."}}],
+                        fallback="No recent announcements",
+                    )
+                ],
+            }
+
+        rows = []
+        for a in announcements[:14]:
+            posted = a.get("posted_human") or a.get("posted_date") or "—"
+            course = cls.shorten_course_name(a.get("course", ""), 22)
+            ann_title = a.get("title") or "Announcement"
+            url = a.get("url") or ""
+            rows.append([
+                cls._rt_cell(posted, code=True, max_len=20),
+                cls._rt_cell(course, max_len=22),
+                cls._rt_cell(ann_title, bold=True, url=url, max_len=72),
+            ])
+
+        return {
+            "text": f"{title} ({len(announcements)} items)",
+            "blocks": top_blocks,
+            "attachments": [
+                cls.accent_card(
+                    cls.COLOR_PRIMARY,
+                    [
+                        {"type": "context", "elements": [{"type": "mrkdwn", "text": f"*Latest Posts*  ·  Showing {len(rows)} of {len(announcements)}"}]},
+                        cls.build_native_table(["Posted", "Course", "Announcement"], rows, ["left", "left", "left"], [False, False, True]),
+                    ],
+                    fallback=f"{title} ({len(announcements)})",
+                )
+            ],
+        }
+
+    @classmethod
     def build_materials_inventory_payload(cls, display_materials: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         rows = []
         total_files = 0

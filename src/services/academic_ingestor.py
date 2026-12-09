@@ -161,6 +161,8 @@ class AcademicIngestor:
     def detect_doc_type(self, filename: str) -> str:
         """Infers document type from filename."""
         fn = filename.lower()
+        if "announcement" in fn:
+            return "announcement"
         if "slide" in fn or "lecture" in fn:
             return "lecture"
         if "lab" in fn:

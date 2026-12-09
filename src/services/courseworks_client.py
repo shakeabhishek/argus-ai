@@ -535,6 +535,212 @@ class CourseWorksClient:
             return "WARNING"   # 72h reminder
         return "UPCOMING"
 
+    def get_announcements(
+        self,
+        course_id: Optional[int] = None,
+        days_back: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Fetches CourseWorks announcements across active courses (or a single course), sorted newest-first."""
+        if not self.is_configured:
+            return []
+
+        tz = ZoneInfo("America/New_York")
+        now_local = datetime.now(tz)
+        courses = self.get_active_courses()
+        if course_id is not None:
+            courses = [c for c in courses if str(c.get("id")) == str(course_id)]
+
+        results: List[Dict[str, Any]] = []
+        for course in courses:
+            cid = course["id"]
+            cname = course.get("name", f"Course {cid}")
+            try:
+                anns = self._request_paginated(
+                    f"/api/v1/courses/{cid}/discussion_topics",
+                    {"only_announcements": "true"},
+                )
+            except Exception as e:
+                logger.debug(f"Could not fetch announcements for course {cid}: {e}")
+                continue
+
+            for a in (anns or []):
+                if not isinstance(a, dict):
+                    continue
+                posted_raw = a.get("posted_at") or a.get("created_at") or ""
+                posted_dt = None
+                posted_human = "Unknown"
+                posted_date = "unknown"
+                if posted_raw:
+                    try:
+                        posted_dt = datetime.fromisoformat(posted_raw.replace("Z", "+00:00")).astimezone(tz)
+                        posted_human = posted_dt.strftime("%b %d · %I:%M %p").replace(" 0", " ")
+                        posted_date = posted_dt.strftime("%Y-%m-%d")
+                    except Exception:
+                        posted_date = posted_raw[:10]
+                        posted_human = posted_raw[:10]
+
+                if days_back is not None and posted_dt is not None:
+                    if (now_local - posted_dt).total_seconds() > days_back * 86400:
+                        continue
+
+                msg_html = a.get("message") or ""
+                body_md = html_to_structured_markdown(msg_html) if msg_html.strip() else ""
+                author_info = a.get("author") or {}
+                author_name = author_info.get("display_name") or a.get("user_name") or "Instructor"
+
+                results.append({
+                    "id": a.get("id"),
+                    "course_id": cid,
+                    "course": cname,
+                    "title": (a.get("title") or "Course Announcement").strip(),
+                    "posted_at": posted_raw,
+                    "posted_date": posted_date,
+                    "posted_human": posted_human,
+                    "author": author_name,
+                    "url": a.get("html_url") or "",
+                    "body_md": body_md,
+                    "attachments": a.get("attachments") or [],
+                })
+
+        results.sort(key=lambda x: str(x.get("posted_at") or ""), reverse=True)
+        return results
+
+    def _sync_course_announcements(
+        self,
+        course: Dict[str, Any],
+        course_dir: Path,
+        headers: Dict[str, str],
+        force_download: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Extracts all announcements (and any attached files) for a single course into `<course_dir>/announcements/`."""
+        synced: List[Dict[str, Any]] = []
+        cid = course["id"]
+        cname = course["name"]
+        tz = ZoneInfo("America/New_York")
+
+        try:
+            anns = self._request_paginated(
+                f"/api/v1/courses/{cid}/discussion_topics",
+                {"only_announcements": "true"},
+            )
+        except Exception as e:
+            logger.debug(f"Could not extract announcements for course {cid}: {e}")
+            return synced
+
+        if not anns or not isinstance(anns, list):
+            return synced
+
+        ann_dir = course_dir / "announcements"
+        ann_dir.mkdir(parents=True, exist_ok=True)
+
+        for a in anns:
+            if not isinstance(a, dict):
+                continue
+            ann_id = a.get("id") or "0"
+            title = (a.get("title") or "Announcement").strip()
+            msg_html = a.get("message") or ""
+            body_md = html_to_structured_markdown(msg_html) if msg_html.strip() else "See CourseWorks announcement page."
+            posted_raw = a.get("posted_at") or a.get("created_at") or ""
+            posted_date = "undated"
+            posted_human = posted_raw or "Unknown"
+            if posted_raw:
+                try:
+                    pdt = datetime.fromisoformat(posted_raw.replace("Z", "+00:00")).astimezone(tz)
+                    posted_date = pdt.strftime("%Y-%m-%d")
+                    posted_human = pdt.strftime("%Y-%m-%d %I:%M %p %Z")
+                except Exception:
+                    posted_date = posted_raw[:10]
+
+            author_info = a.get("author") or {}
+            author_name = author_info.get("display_name") or a.get("user_name") or "Instructor"
+            safe_title = re.sub(r"[^\w\-_]", "_", title)[:42].strip("_") or "post"
+            doc_filename = f"announcement_{posted_date}_{ann_id}_{safe_title}.md"
+            doc_path = ann_dir / doc_filename
+
+            att_lines = []
+            for att in (a.get("attachments") or []):
+                if isinstance(att, dict) and att.get("display_name"):
+                    att_lines.append(f"- {att.get('display_name')} ({att.get('url', '')})")
+            att_section = ("\n\n## Attachments\n" + "\n".join(att_lines)) if att_lines else ""
+
+            doc_content = (
+                f"# Announcement: {title}\n"
+                f"Course: {cname}\n"
+                f"Posted: {posted_human}\n"
+                f"Author: {author_name}\n"
+                f"URL: {a.get('html_url', '')}\n\n"
+                f"## Announcement Details\n{body_md}{att_section}\n"
+            )
+
+            changed = not doc_path.exists() or force_download or doc_path.read_text(encoding="utf-8") != doc_content
+            if changed:
+                doc_path.write_text(doc_content, encoding="utf-8")
+            synced.append({
+                "course": cname,
+                "filename": doc_filename,
+                "path": str(doc_path),
+                "size_bytes": doc_path.stat().st_size,
+                "downloaded": changed,
+                "status": "extracted" if changed else "cached",
+                "doc_type": "announcement",
+            })
+
+            # Download any PDF/text/markdown attachments linked directly on the announcement
+            for att in (a.get("attachments") or []):
+                if not isinstance(att, dict):
+                    continue
+                afname = att.get("display_name") or att.get("filename")
+                afurl = att.get("url")
+                asize = att.get("size", 0)
+                if afname and afurl and afname.lower().endswith((".pdf", ".md", ".txt")):
+                    att_path = ann_dir / afname
+                    if force_download or not att_path.exists() or (asize and att_path.stat().st_size != asize):
+                        try:
+                            req = urllib.request.Request(afurl, headers=headers)
+                            with urllib.request.urlopen(req, timeout=20) as resp:
+                                att_path.write_bytes(resp.read())
+                            synced.append({
+                                "course": cname,
+                                "filename": afname,
+                                "path": str(att_path),
+                                "size_bytes": att_path.stat().st_size,
+                                "downloaded": True,
+                                "status": "downloaded",
+                                "doc_type": "announcement_attachment",
+                            })
+                        except Exception as dl_err:
+                            logger.debug(f"Could not download announcement attachment {afname}: {dl_err}")
+
+        return synced
+
+    def sync_announcements_only(self, force_download: bool = False) -> Dict[str, Any]:
+        """Fast incremental sync of CourseWorks announcements across all active courses."""
+        courses = self.get_active_courses()
+        synced: List[Dict[str, Any]] = []
+        if not self.is_configured:
+            return {"status": "unconfigured", "courses_count": 0, "announcements_synced": 0, "new_or_updated": 0, "files": []}
+
+        headers = {"User-Agent": "Argus-CourseWorks-Copilot/1.0"}
+        if self.api_token:
+            headers["Authorization"] = f"Bearer {self.api_token}"
+        if self.session_cookie:
+            headers["Cookie"] = self.session_cookie
+
+        for course in courses:
+            cname = re.sub(r"[^\w\-_]", "_", course["name"])
+            course_dir = self.docs_dir / cname
+            course_dir.mkdir(parents=True, exist_ok=True)
+            synced.extend(self._sync_course_announcements(course, course_dir, headers, force_download=force_download))
+
+        new_cnt = sum(1 for x in synced if x.get("downloaded"))
+        return {
+            "status": "success",
+            "courses_count": len(courses),
+            "announcements_synced": len(synced),
+            "new_or_updated": new_cnt,
+            "files": synced,
+        }
+
     def sync_course_materials(self, max_files_per_course: int = 10, force_download: bool = False) -> Dict[str, Any]:
         """Crawls and downloads course lecture slides, syllabi, readings, and assignment rubrics from CourseWorks.
         
@@ -674,6 +880,13 @@ class CourseWorksClient:
                                 })
                 except Exception as s_err:
                     logger.debug(f"Could not extract syllabus for course {cid}: {s_err}")
+
+                # 4. Extract Course Announcements (and any announcement attachments) into `<course_dir>/announcements/`
+                try:
+                    ann_synced = self._sync_course_announcements(course, course_dir, headers, force_download=force_download)
+                    synced_files.extend(ann_synced)
+                except Exception as ann_err:
+                    logger.debug(f"Could not sync announcements for course {cid}: {ann_err}")
 
         # If offline / mock or if directory is empty, seed realistic CourseWorks documents
         if not synced_files:

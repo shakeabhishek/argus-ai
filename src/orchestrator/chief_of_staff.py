@@ -355,7 +355,7 @@ Operational Rules & Learnings:
    - When: Anything involving Google Calendar, agenda, schedule, timeline, meetings, availability, scheduling events, Gmail inbox triage, drafting/sending emails, study timeblocks, or meeting dossiers.
    - Args: {}
 2. academic
-   - When: Anything involving Columbia courses, lectures, slides, syllabi, homework, assignments, solving assignments, exams, mock quizzes, flashcards, cheat sheets, CourseWorks/Gradescope/Ed Discussion, academic deadlines, or uploaded study files/screenshots.
+   - When: Anything involving Columbia courses, lectures, slides, syllabi, course announcements, homework, assignments, solving assignments, exams, mock quizzes, flashcards, cheat sheets, CourseWorks/Gradescope/Ed Discussion, academic deadlines, or uploaded study files/screenshots.
    - Args: {}
 3. todos
    - When: Managing or viewing the unified task / todo list (view todos, mark a task done/completed, reopen/undo a completed task, or add a new personal task).
