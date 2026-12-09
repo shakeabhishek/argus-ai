@@ -334,29 +334,66 @@ class AcademicIngestor:
             "details": indexed_items,
         }
 
-    def _compute_lexical_overlap(self, query: str, text: str, page_label: str) -> float:
-        """Computes BM25-style lexical token overlap with exact keyword bonuses."""
-        q_tokens = set(re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query.lower()))
+    def _compute_lexical_overlap(
+        self,
+        query: str,
+        text: str,
+        page_label: str,
+        filename: str = "",
+        exclude_course: str = "",
+    ) -> float:
+        """Computes stopword-filtered, stem-aware lexical token overlap across text, page, and filename."""
+        stop_words = {
+            "what", "when", "where", "who", "why", "how", "which", "did", "does", "do",
+            "is", "are", "was", "were", "the", "a", "an", "of", "to", "in", "on", "for",
+            "with", "about", "from", "by", "at", "my", "our", "your", "this", "that",
+            "class", "course", "professor", "prof", "teacher", "instructor", "say", "said",
+            "tell", "me", "please", "can", "you", "there", "any", "have", "has",
+        }
+        course_stop = set()
+        if exclude_course:
+            course_stop = set(re.findall(r"\b[a-z0-9]{2,}\b", exclude_course.lower()))
+            # Also ignore common abbreviations of course words like "gen" for "generative"
+            if "generative" in course_stop:
+                course_stop.add("gen")
+                course_stop.add("genai")
+
+        raw_tokens = re.findall(r"\b[a-zA-Z0-9_\-]{2,}\b", query.lower())
+        q_tokens = []
+        for tok in raw_tokens:
+            if tok in stop_words or tok in course_stop:
+                continue
+            q_tokens.append(tok)
+        if not q_tokens:
+            q_tokens = [t for t in raw_tokens if t not in stop_words] or raw_tokens
         if not q_tokens:
             return 0.0
 
         t_lower = text.lower()
         t_no_hyphen = t_lower.replace("-", "")
         p_lower = page_label.lower()
+        fn_lower = filename.lower().replace("_", " ").replace("-", " ")
 
-        # Check for exact slide / section matches (e.g. 'slide 14')
         slide_bonus = 0.0
         slide_m = re.search(r"slide\s+(\d+)", query.lower())
         if slide_m and f"slide {slide_m.group(1)}" in p_lower:
             slide_bonus += 0.4
 
-        matched_tokens = 0
-        for token in q_tokens:
-            if token in t_lower or token in t_no_hyphen or token in p_lower:
-                # Longer tokens are more informative
-                matched_tokens += 1 if len(token) < 5 else 1.5
+        matched_weight = 0.0
+        total_weight = 0.0
+        for token in set(q_tokens):
+            weight = 1.0 if len(token) < 5 else 1.6
+            total_weight += weight
+            # Simple plural/singular stem (e.g. 'presentations' -> 'presentation', 'exams' -> 'exam')
+            stem = token[:-1] if (len(token) >= 5 and token.endswith("s") and not token.endswith("ss")) else token
+            in_body = (token in t_lower or stem in t_lower or token in t_no_hyphen or token in p_lower or stem in p_lower)
+            in_fn = (token in fn_lower or stem in fn_lower)
+            if in_body:
+                matched_weight += weight
+            if in_fn:
+                matched_weight += weight * 0.65
 
-        token_score = min(1.0, matched_tokens / max(len(q_tokens), 1))
+        token_score = min(1.0, matched_weight / max(total_weight, 1.0))
         return min(1.0, token_score + slide_bonus)
 
     def _compute_metadata_match(self, query: str, payload: Dict[str, Any]) -> float:
@@ -494,7 +531,13 @@ class AcademicIngestor:
                         course = cleaned_part
                         break
 
-            lexical_score = self._compute_lexical_overlap(query, text, page)
+            lexical_score = self._compute_lexical_overlap(
+                query,
+                text,
+                page,
+                filename=filename,
+                exclude_course=target_course or "",
+            )
             metadata_score = self._compute_metadata_match(query, payload)
 
             # Target Document Match Bonus: massive boost if chunk belongs to target_filename
