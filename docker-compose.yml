@@ -64,7 +64,8 @@ services:
       - ./LEARNINGS.md:/app/LEARNINGS.md:z
       - ./credentials.json:/app/credentials.json:ro
       - ./token.json:/app/token.json:rw
-      - /Users/shakeitabhishek/Documents/columbia/Fall 2026/argus:/documents/columbia/fall 2026/argus:z
+      # Host course folder comes from .env (COURSE_DOCS_HOST_DIR); container path matches ACADEMIC_DOCS_DIR
+      - ${COURSE_DOCS_HOST_DIR:?set COURSE_DOCS_HOST_DIR in .env}:/documents/columbia/fall 2026/argus:z
     ports:
       - "8000:8000"
     command: ["python", "main.py"]

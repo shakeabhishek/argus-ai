@@ -182,12 +182,13 @@ cp .env.example .env
 | `GEMINI_API_KEY`, optional `GEMINI_MODEL` | Fallback model, or the only model without OpenAI |
 | `COURSEWORKS_API_TOKEN`, `COURSEWORKS_BASE_URL` (or `CANVAS_API_TOKEN`) | Course files, assignments, events |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` + `credentials.json` / `token.json` | Gmail and Calendar (`python scripts/setup_google_auth.py`) |
+| `COURSE_DOCS_HOST_DIR` | Your course folder on the host (mounted into the container) |
 | `ACADEMIC_DOCS_DIR` | Where course files live inside the container |
 | `QDRANT_COLLECTION` | Which vector collection to read and write |
 | `APOLLO_API_KEY` (optional) | Lead search for outreach. Without it, Argus says it has no leads instead of inventing any. |
 | `SLACK_CHANNEL_*`, `USER_TIMEZONE` | Channel names and time zone (default `America/New_York`) |
 
-In `docker-compose.yml`, point the course-folder volume of `argus-core` at your own documents folder.
+Set `COURSE_DOCS_HOST_DIR` in `.env` to the folder on your machine that holds your course files; `docker-compose.yml` mounts it into `argus-core`.
 
 ### 2. Start
 
