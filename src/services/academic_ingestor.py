@@ -516,15 +516,34 @@ class AcademicIngestor:
                     if any(past_fn in fn_lower for past_fn in ["c1.pdf", "p1.pdf", "hw0_", "solutions.pdf", "homework_1", "homework_2"]):
                         target_bonus -= 0.7
 
-            # Target Course Match Bonus / Off-Course Penalty
+            # Announcement Relevance Boost (professors post exam rules, presentation logistics, deadlines here)
+            is_announcement = (doc_type == "announcement") or ("announcement" in fn_lower)
+            if is_announcement:
+                if any(w in q_low for w in ["announce", "announced", "announcement", "professor say", "prof say", "say about", "said about", "presentation", "logistics", "format", "instruction", "requirement", "exam", "deadline", "update", "recap", "office hour"]):
+                    target_bonus += 0.85
+
+            # Target Course Match Bonus / Strict Off-Course Penalty
             if clean_course:
                 course_lower = course.lower()
                 fp_lower = file_path_str.lower()
-                course_tokens = [t for t in re.findall(r"\b[a-zA-Z0-9]{4,}\b", clean_course) if t not in {"fall", "2026", "fa2026", "emba", "course"}]
-                if clean_course in course_lower or (course_tokens and any(t in course_lower or t in fp_lower for t in course_tokens)):
-                    target_bonus += 1.2
+                # Normalize punctuation/extra spaces for exact course comparison
+                norm_target_c = re.sub(r"[^a-z0-9]+", " ", clean_course).strip()
+                norm_cand_c = re.sub(r"[^a-z0-9]+", " ", course_lower).strip()
+                norm_fp = re.sub(r"[^a-z0-9]+", " ", fp_lower).strip()
+
+                generic_stop = {"fall", "2026", "2025", "fa2026", "emba", "course", "class", "business", "generative", "modern", "management", "design", "systems", "section", "term", "full", "half"}
+                distinct_tokens = [t for t in re.findall(r"\b[a-z0-9]{4,}\b", norm_target_c) if t not in generic_stop]
+
+                if norm_target_c and (norm_target_c == norm_cand_c or norm_target_c in norm_cand_c or norm_target_c in norm_fp):
+                    target_bonus += 1.8
+                elif distinct_tokens:
+                    hits_cnt = sum(1 for t in distinct_tokens if t in norm_cand_c or t in norm_fp)
+                    if hits_cnt / len(distinct_tokens) >= 0.5:
+                        target_bonus += 1.4
+                    else:
+                        target_bonus -= 1.8
                 else:
-                    target_bonus -= 1.0
+                    target_bonus -= 1.8
 
             rerank_score = (0.50 * dense_score) + (0.35 * lexical_score) + (0.15 * metadata_score) + target_bonus
 

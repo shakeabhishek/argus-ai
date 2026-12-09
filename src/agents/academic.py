@@ -332,38 +332,76 @@ Your objectives:
 
         return None
 
+    def _get_indexed_courses(self) -> List[str]:
+        """Dynamically returns canonical course names from the indexed academic docs directory."""
+        courses: List[str] = []
+        try:
+            docs_root = self.ingestor.docs_dir
+            if docs_root.exists():
+                for child in sorted(docs_root.iterdir()):
+                    if child.is_dir() and not child.name.startswith("."):
+                        cleaned = self.ingestor.clean_course_name(child.name)
+                        if cleaned and cleaned not in courses:
+                            courses.append(cleaned)
+        except Exception:
+            pass
+        return courses
+
     def _resolve_target_course(self, query: str, context: Optional[Dict[str, Any]]) -> Optional[str]:
-        """Resolves the active course from the query or thread history so follow-ups never drift to another course."""
+        """Resolves the active course using LLM-selected course_hint first, then dynamic indexed course matching."""
         import re
+
+        # 0. Prefer exact canonical course chosen by the LLM tool router!
+        if context and context.get("_llm_target_course"):
+            hint = str(context["_llm_target_course"]).strip()
+            if hint:
+                indexed = self._get_indexed_courses()
+                norm_h = re.sub(r"[^a-z0-9]+", " ", hint.lower()).strip()
+                # Exact or substring match against real indexed courses
+                for ic in indexed:
+                    norm_ic = re.sub(r"[^a-z0-9]+", " ", ic.lower()).strip()
+                    if norm_h == norm_ic or norm_h in norm_ic or norm_ic in norm_h:
+                        return ic
+                # Token overlap against real indexed courses
+                h_toks = {t for t in norm_h.split() if len(t) >= 3 and t not in {"class", "course", "the", "for", "and"}}
+                best_ic, best_ratio = None, 0.0
+                for ic in indexed:
+                    ic_toks = set(re.sub(r"[^a-z0-9]+", " ", ic.lower()).split())
+                    if h_toks:
+                        ratio = len(h_toks & ic_toks) / len(h_toks)
+                        if ratio > best_ratio:
+                            best_ratio = ratio
+                            best_ic = ic
+                if best_ic and best_ratio >= 0.5:
+                    return best_ic
+
         thread_ctx = ""
         if context:
             thread_ctx = f"{(context.get('thread_context') or '')} {(context.get('thread_history') or '')}".strip()
 
-        # Normalize curly apostrophes (’ / ‘) to straight ASCII apostrophes (')
         norm_query = query.replace("’", "'").replace("‘", "'")
         norm_thread = thread_ctx.replace("’", "'").replace("‘", "'")
 
-        # Strip negated clauses like "not robotics studio" or "instead of robotics" so negative corrections don't match the wrong course
         clean_q = re.sub(r"\b(?:and\s+)?(?:not|instead\s+of|rather\s+than)\s+[a-zA-Z0-9\s&'\-]+$", "", norm_query.strip(), flags=re.IGNORECASE)
         q_pos_lower = clean_q.lower()
         combined = f"{clean_q}\n{norm_thread}"
         c_lower = combined.lower()
 
         course_aliases = [
+            (["gen ai for business", "genai for business", "generative ai for business", "korst", "sliman", "ben sliman"], "Generative AI for Business  Jeremy Korst  Malek Ben Sliman  FA2026"),
             (["financial planning", "fp&a", "fpa", "baldenius", "overhead", "oh rate", "cost allocation", "normal costing"], "EMBA Financial Planning   Analysis  Tim Baldenius  FA2026"),
             (["corporate innovator", "napoleon", "duggan"], "Corporate Innovator  formerly Napoleon s Glance   William Duggan  FA2026"),
             (["4701", "artificial intelligence", "ai class", "ai course", "ai assignment", "ai homework", "ai exam", "the ai ", "ansaf", "gofai", "expectiminimax"], "COMSW 4701: 001 2026 3 - ARTIFICIAL INTELLIGENCE"),
             (["4118", "operating systems"], "COMS 4118: Operating Systems"),
             (["6998", "high performance ml"], "COMS 6998: High Performance ML"),
             (["foundations of ai", "business analytics ii"], "Business Analytics II  Foundations of AI  Daniel Guetta  FA2026"),
-            (["modern ai", "deep learning", "generative ai", "business analytics iii"], "Business Analytics III  Modern AI  Deep Learning  and Generative AI  Daniel Guetta  FA2026"),
+            (["business analytics iii", "business analytics 3", "daniel guetta", "guetta", "modern ai", "deep learning"], "Business Analytics III  Modern AI  Deep Learning  and Generative AI  Daniel Guetta  FA2026"),
             (["4000", "prof development", "leadership"], "ENGIE 4000: 016 2025 3 - PROF DEVELOPMENT LEADERSHIP"),
             (["robotics studio", "robotics"], "ROBOTICS STUDIO  Fall 2026"),
             (["tech ethics", "lasala", "jeremy ney"], "Tech Ethics  Christopher LaSala Jeremy Ney  FA2026"),
             (["managerial decision", "brockner"], "Managerial Decision Making  Full-Term   Joel Brockner  FA2026"),
             (["leader's voice", "leaders voice", "leader s voice", "aspel", "tlv"], "The Leader s Voice  Communication Skills for Leading Organizations  Brad Aspel  FA2026"),
         ]
-        # Check positive query first, then thread context
         for keywords, canonical_course in course_aliases:
             if any(kw in q_pos_lower for kw in keywords):
                 return canonical_course
@@ -371,7 +409,6 @@ Your objectives:
             if any(kw in c_lower for kw in keywords):
                 return canonical_course
 
-        # Also check structured citations in thread_ctx: [Course | Filename | Slide]
         if thread_ctx:
             cit_courses = re.findall(r"\[([^|\]]+)\|\s*[^|\]]+\|\s*[^\]]+\]", thread_ctx)
             for cc in cit_courses:
@@ -1463,14 +1500,19 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         }
 
     def execute(self, user_prompt: str, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """LLM-first academic tool router (no hardcoded keyword shortcuts)."""
+        """LLM-first academic tool router with dynamic indexed course catalog (no hardcoded shortcuts)."""
         self.report_status(context, "Thinking about academic request...")
+        indexed_courses = self._get_indexed_courses()
+        courses_list_str = "\n".join(f"  - {c}" for c in indexed_courses[:30])
         plan = self.plan_tool_call(
             user_prompt=user_prompt,
             tools_catalog=self.TOOLS_CATALOG,
             context=context,
             extra_instructions=(
-                "- If the user asks about a SPECIFIC course's exam, assignment, syllabus, or concept (e.g. 'when is the FP&A exam?'), ALWAYS pick `answer_coursework_question`, NOT `view_deadlines`.\n"
+                f"Available Indexed Courses (pick the EXACT matching name for `course_hint` when a course is referenced):\n{courses_list_str}\n\n"
+                "- Carefully distinguish similar course names! For example, 'Gen AI for business' is "
+                "'Generative AI for Business  Jeremy Korst  Malek Ben Sliman  FA2026', NOT 'Business Analytics III'.\n"
+                "- If the user asks about a SPECIFIC course's exam, assignment, syllabus, presentation, announcement details, or concept, ALWAYS pick `answer_coursework_question` and populate `course_hint` with the EXACT course name from the list above.\n"
                 "- Only pick `view_deadlines` when asking for a global deadline overview across courses.\n"
                 "- If the user asks to solve an assignment/homework/case, ALWAYS pick `propose_assignment_solve`.\n"
                 "- If the user asks to create/generate a mock quiz, practice exam, or quiz for specific lectures/questions, pick `generate_mock_quiz_html`."
@@ -1480,37 +1522,40 @@ h1{{color:#38bdf8;border-bottom:1px solid rgba(255,255,255,0.12);padding-bottom:
         if plan:
             tool = plan.get("tool", "")
             args = plan.get("args") or {}
+            ctx = dict(context or {})
+            if args.get("course_hint"):
+                ctx["_llm_target_course"] = str(args["course_hint"]).strip()
 
             if tool == "answer_coursework_question":
-                return self.answer_coursework_question(user_prompt, context=context)
+                return self.answer_coursework_question(user_prompt, context=ctx)
             if tool == "view_deadlines":
-                return self._build_deadlines_widget_response(timeframe=args.get("timeframe", "all"), context=context)
+                return self._build_deadlines_widget_response(timeframe=args.get("timeframe", "all"), context=ctx)
             if tool == "view_announcements":
                 return self.view_recent_announcements(
                     course_hint=args.get("course_hint", ""),
                     days_back=int(args.get("days_back") or 14),
-                    context=context,
+                    context=ctx,
                 )
             if tool == "sync_announcements":
-                return self.sync_courseworks_announcements(context=context)
+                return self.sync_courseworks_announcements(context=ctx)
             if tool == "generate_mock_quiz_html":
-                return self.generate_mock_quiz_html(user_prompt, context=context)
+                return self.generate_mock_quiz_html(user_prompt, context=ctx)
             if tool == "generate_practice_quiz":
-                return self.generate_practice_quiz(user_prompt, context=context)
+                return self.generate_practice_quiz(user_prompt, context=ctx)
             if tool == "generate_exam_cheat_sheet":
-                return self.generate_exam_cheat_sheet(user_prompt, context=context)
+                return self.generate_exam_cheat_sheet(user_prompt, context=ctx)
             if tool == "propose_assignment_solve":
-                return self.propose_assignment_solve(user_prompt, context=context)
+                return self.propose_assignment_solve(user_prompt, context=ctx)
             if tool == "generate_pre_class_brief":
-                target_c = args.get("course_hint") or self._resolve_target_course(user_prompt, context) or user_prompt
-                return self.generate_pre_class_brief(target_c, session_title=user_prompt, context=context)
+                target_c = args.get("course_hint") or self._resolve_target_course(user_prompt, ctx) or user_prompt
+                return self.generate_pre_class_brief(target_c, session_title=user_prompt, context=ctx)
             if tool == "list_indexed_materials":
                 return self._list_indexed_materials(user_prompt)
             if tool == "sync_courseworks":
                 sync_res = self.sync_courseworks_materials()
                 return {"agent": self.name, "text": sync_res["text"], "sync_data": sync_res}
             if tool == "sync_gradescope_ed":
-                return self.sync_gradescope_and_ed(target=args.get("target", "both"), context=context)
+                return self.sync_gradescope_and_ed(target=args.get("target", "both"), context=ctx)
             if tool == "sync_calendar_deadlines":
                 return self.sync_deadlines_to_calendar()
 
